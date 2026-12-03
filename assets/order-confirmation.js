@@ -3,6 +3,47 @@
   const LAST_ORDER_REFERENCE_KEY = "athletonic-last-order-reference";
   const GUEST_EMAIL_KEY = "athletonic-guest-email";
   const LAST_TRANSFER_ORDER_KEY = "athletonic-last-transfer-order";
+  const TRACKED_ORDERS_KEY = "athletonic-tracked-orders-v1";
+
+  function trackPurchaseOnce(order, orderItems, amounts) {
+    const ref = String(order?.order_reference || "").trim();
+    if (!ref) return;
+    try {
+      const tracked = JSON.parse(localStorage.getItem(TRACKED_ORDERS_KEY) || "[]");
+      if (Array.isArray(tracked) && tracked.includes(ref)) return;
+      const value = Number(((Number(amounts?.total_cents) || 0) / 100).toFixed(2));
+      const currency = String(order?.currency || "USD").toUpperCase();
+      const items = (Array.isArray(orderItems) ? orderItems : []).map((item) => ({
+        item_id: String(item.product_id || item.sku || item.name || ""),
+        item_name: String(item.name || ""),
+        item_brand: String(item.brand || ""),
+        item_variant: String(item.variant || ""),
+        price: Number(((Number(item.unit_amount_cents) || 0) / 100).toFixed(2)),
+        quantity: Number(item.quantity) || 1,
+      }));
+      if (typeof window.gtag === "function") {
+        window.gtag("event", "purchase", {
+          transaction_id: ref,
+          value,
+          currency,
+          shipping: Number(((Number(amounts?.shipping_cents) || 0) / 100).toFixed(2)),
+          tax: Number(((Number(amounts?.tax_cents) || 0) / 100).toFixed(2)),
+          items,
+        });
+      } else {
+        window.dataLayer = window.dataLayer || [];
+        window.dataLayer.push({
+          event: "purchase",
+          ecommerce: { transaction_id: ref, value, currency, items },
+        });
+      }
+      const next = Array.isArray(tracked) ? tracked.slice(-49) : [];
+      next.push(ref);
+      localStorage.setItem(TRACKED_ORDERS_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage/tracking errors
+    }
+  }
 
   const statusEl = document.querySelector("[data-confirmation-status]");
   const summaryEl = document.querySelector("[data-order-summary]");
@@ -73,6 +114,7 @@
     if (isBankTransfer || paid) {
       localStorage.removeItem(CART_STORAGE_KEY);
       localStorage.setItem(LAST_ORDER_REFERENCE_KEY, order.order_reference);
+      trackPurchaseOnce(order, orderItems, amounts);
     }
 
     if (summaryEl) {

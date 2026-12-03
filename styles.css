@@ -907,6 +907,9 @@ textarea {
 }
 
 @media (max-width: 720px) {
+  .header-locale-menu {
+    max-width: calc(100vw - 24px);
+  }
   .header-locale-caret {
     display: none;
   }
@@ -3199,7 +3202,8 @@ h1 {
   text-align: center;
   background: var(--white);
 }
-.hub-signin h1 {
+.hub-signin h1,
+.hub-signin h2 {
   margin: 0 0 8px;
   font-size: 26px;
   color: var(--blue);
@@ -9729,6 +9733,7 @@ span.deal-pct,
   right: 0;
   z-index: 60;
   min-width: 248px;
+  max-width: calc(100vw - 24px);
   max-height: min(68vh, 480px);
   overflow-y: auto;
   padding: 6px;
@@ -10651,3 +10656,114 @@ body[data-live-category]:not(.live-category-ready) .listing-sections {
     gap: 8px;
   }
 }
+
+.mobile-shop-nav { display: none; }
+
+@media (max-width: 760px) {
+  /* Keep the legacy combat group secondary even before JavaScript initializes. */
+  nav.department-nav > details[data-premium-menu="combat"],
+  nav.department-nav > details:has(.department-submenu-panel a[href="/boxing-gloves"]) {
+    order: 10;
+  }
+
+  nav.department-nav[data-mobile-shop-source]:not([data-premium-navigation]) { display: none !important; }
+
+  nav.mobile-shop-nav {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    width: 100%;
+    background: #fff;
+    border-block: 1px solid #e7ecf1;
+  }
+
+  nav.mobile-shop-nav a {
+    display: grid;
+    place-items: center;
+    min-height: 44px;
+    padding: 4px;
+    color: #132238;
+    text-align: center;
+    text-decoration: none;
+    font-size: clamp(12px, 3.4vw, 14px);
+    font-weight: 650;
+  }
+
+  nav.mobile-shop-nav a[aria-current="page"] {
+    box-shadow: inset 0 -2px #244f84;
+  }
+
+  nav.mobile-shop-nav a:focus-visible {
+    outline: 2px solid #244f84;
+    outline-offset: -3px;
+  }
+
+  .mobile-categories-panel .mobile-category-group:last-child > summary {
+    font-weight: 550;
+  }
+}
+
+/* Audit fixes: cart drawer hidden rows, checkout steps list, and tablet header search */
+.cart-total[hidden],
+.cart-discount-row[hidden],
+.cart-final-row[hidden] {
+  display: none !important;
+}
+
+.drawer-header .checkout-steps {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  flex-basis: 100%;
+  font-size: 13px;
+}
+
+.drawer-header .checkout-steps li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #5b697c;
+}
+
+.drawer-header .checkout-steps li[aria-current="step"] {
+  color: #0b1b32;
+}
+
+.drawer-header .checkout-steps li > span {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: #e6ecf5;
+  color: #0b1b32;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.drawer-header .checkout-steps li[aria-current="step"] > span {
+  background: #0b1b32;
+  color: #ffffff;
+}
+
+@media (min-width: 761px) and (max-width: 960px) {
+  .header-main {
+    flex-wrap: wrap;
+    row-gap: 10px;
+  }
+
+  .header-main > .search-wrapper,
+  .header-main > .market-search {
+    order: 3;
+    flex: 1 1 100%;
+    width: 100%;
+    max-width: none;
+  }
+
+  .market-search input {
+    min-width: 180px;
+  }
+}
+

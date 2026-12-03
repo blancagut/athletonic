@@ -1,3 +1,702 @@
+/* BFCM-2026-CORE:BEGIN — BLACK_FRIDAY_CYBER_MONDAY_2026 client pricing + server-synced countdown */
+(function (root) {
+  "use strict";
+  if (!root || root.AthletonicBFCM) return;
+
+  var ID = "BLACK_FRIDAY_CYBER_MONDAY_2026";
+  var PCT = 30;
+  var BADGE = "-30%";
+  var STARTS_AT_MS = Date.parse("2026-11-27T00:00:00-05:00");
+  var ENDS_AT_MS = Date.parse("2026-11-30T23:59:59-05:00");
+  var STORE_KEY = "athletonic:bfcm2026:sync";
+  var listeners = [];
+  var memSync = null;
+
+  function readSync() {
+    if (memSync) return memSync;
+    try {
+      memSync = JSON.parse(root.localStorage.getItem(STORE_KEY) || "null") || null;
+      return memSync;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function writeSync(payload) {
+    if (!payload || typeof payload !== "object") return;
+    var serverNow = Number(payload.server_now_ms || (payload.server_now && Date.parse(payload.server_now)) || 0);
+    var offset = isFinite(serverNow) && serverNow > 0 ? serverNow - Date.now() : 0;
+    var prevActive = isActive();
+    memSync = {
+      offset_ms: offset,
+      rolled_back: payload.rolled_back === true || payload.active === false && serverNow < ENDS_AT_MS && serverNow >= STARTS_AT_MS,
+      checked_at: Date.now(),
+    };
+    try {
+      root.localStorage.setItem(STORE_KEY, JSON.stringify(memSync));
+    } catch (e) {}
+    var nextActive = isActive();
+    if (prevActive !== nextActive) notifyListeners(nextActive);
+  }
+
+  function now() {
+    var sync = readSync();
+    var offset = sync && isFinite(sync.offset_ms) && Math.abs(sync.offset_ms) < 7 * 864e5 ? Number(sync.offset_ms) : 0;
+    return Date.now() + offset;
+  }
+
+  function rolledBack() {
+    var sync = readSync();
+    return Boolean(sync && sync.rolled_back === true && Date.now() - Number(sync.checked_at || 0) < 15 * 60 * 1000);
+  }
+
+  function isActive(atMs) {
+    var t = atMs != null ? Number(atMs) : now();
+    return !rolledBack() && t >= STARTS_AT_MS && t < ENDS_AT_MS;
+  }
+
+  function remainingMs(atMs) {
+    return isActive(atMs) ? Math.max(0, ENDS_AT_MS - (atMs != null ? Number(atMs) : now())) : 0;
+  }
+
+  function onStatusChange(fn) {
+    if (typeof fn === "function") listeners.push(fn);
+  }
+
+  function notifyListeners(active) {
+    for (var i = 0; i < listeners.length; i += 1) {
+      try { listeners[i](active); } catch (e) {}
+    }
+  }
+
+  function int(value) {
+    var n = Math.round(Number(value));
+    return isFinite(n) && n > 0 ? n : 0;
+  }
+
+  function priceCents(original) {
+    var c = int(original);
+    return c ? Math.round((c * (100 - PCT)) / 100) : 0;
+  }
+
+  function priceDollars(original) {
+    var c = Math.round(Number(original) * 100);
+    return c > 0 ? Number((priceCents(c) / 100).toFixed(2)) : 0;
+  }
+
+  var CENT_COMPARE = ["compare_at_price_cents", "compareAtPriceCents", "compare_at_cents", "regular_price_cents", "regularPriceCents"];
+  var DOLLAR_COMPARE = ["compare_at_price", "compareAtPrice", "compare_at", "compare_price", "was_price", "regular_price", "regularPrice", "compare_at_price_usd", "compare_at_price_min", "compare_at_price_min_usd"];
+
+  function maxOf(entity, keys) {
+    var best = 0;
+    for (var i = 0; i < keys.length; i += 1) {
+      var v = Number(entity[keys[i]]);
+      if (isFinite(v) && v > best) best = v;
+    }
+    return best;
+  }
+
+  function hasOwnPreExistingDiscount(entity) {
+    if (!entity || typeof entity !== "object" || entity.campaign_id === ID) return false;
+    if (entity.on_sale === true && Number(entity.compare_at) > Number(entity.price)) return true;
+    var pc = int(entity.price_cents);
+    if (pc) {
+      if (maxOf(entity, CENT_COMPARE) > pc) return true;
+      var dCmp = maxOf(entity, DOLLAR_COMPARE);
+      if (dCmp > 0 && Math.round(dCmp * 100) > pc) return true;
+      return false;
+    }
+    var pd = Number(entity.price != null ? entity.price : (entity.price_usd != null ? entity.price_usd : (entity.price_min != null ? entity.price_min : entity.price_min_usd)));
+    if (pd > 0) return maxOf(entity, DOLLAR_COMPARE) > pd + 0.004;
+    return false;
+  }
+
+  function hasPreExistingDiscount(entity) {
+    if (!entity || typeof entity !== "object" || entity.campaign_id === ID) return false;
+    if (hasOwnPreExistingDiscount(entity)) return true;
+    if (Array.isArray(entity.variants) && entity.variants.some(hasOwnPreExistingDiscount)) return true;
+    return false;
+  }
+
+  function clone(obj) {
+    var out = {};
+    for (var k in obj) if (Object.prototype.hasOwnProperty.call(obj, k)) out[k] = obj[k];
+    return out;
+  }
+
+  function tag(next, originalCents) {
+    next.campaign_id = ID;
+    next.campaign_discount_pct = PCT;
+    next.campaign_badge = BADGE;
+    if (originalCents) next.campaign_original_price_cents = originalCents;
+    return next;
+  }
+
+  function applyToEntity(entity) {
+    if (!entity || typeof entity !== "object" || entity.campaign_id === ID || entity._price_override === true) return entity;
+    if (hasOwnPreExistingDiscount(entity)) return entity;
+
+    var pc = int(entity.price_cents);
+    var pd = Number(entity.price);
+    var pusd = Number(entity.price_usd);
+    var pmin = Number(entity.price_min);
+    var pmax = Number(entity.price_max);
+    var pminUsd = Number(entity.price_min_usd);
+    var pmaxUsd = Number(entity.price_max_usd);
+
+    var originalCents = pc || (pd > 0 ? Math.round(pd * 100) : (pusd > 0 ? Math.round(pusd * 100) : (pmin > 0 ? Math.round(pmin * 100) : (pminUsd > 0 ? Math.round(pminUsd * 100) : 0))));
+    if (!originalCents) return entity;
+
+    var saleCents = priceCents(originalCents);
+    var next = clone(entity);
+
+    if (pc) {
+      next.price_cents = saleCents;
+      next.compare_at_price_cents = originalCents;
+      next.regular_price_cents = originalCents;
+      if ("compareAtPriceCents" in entity) next.compareAtPriceCents = originalCents;
+      if ("compare_at_cents" in entity) next.compare_at_cents = originalCents;
+      if (int(entity.price_min_cents)) {
+        next.campaign_original_price_min_cents = int(entity.price_min_cents);
+        next.price_min_cents = priceCents(entity.price_min_cents);
+      }
+      if (int(entity.price_max_cents)) {
+        next.campaign_original_price_max_cents = int(entity.price_max_cents);
+        next.price_max_cents = priceCents(entity.price_max_cents);
+      }
+    }
+    if (pd > 0) {
+      var origDollars = Number((originalCents / 100).toFixed(2));
+      var saleDollars = Number((saleCents / 100).toFixed(2));
+      next.price = typeof entity.price === "string" ? saleDollars.toFixed(2) : saleDollars;
+      if ("compare_at" in entity || "on_sale" in entity || "discount_pct" in entity) {
+        next.compare_at = origDollars;
+        next.on_sale = true;
+        next.discount_pct = PCT;
+      } else {
+        next.compare_at_price = typeof entity.price === "string" ? origDollars.toFixed(2) : origDollars;
+      }
+      if ("compareAtPrice" in entity) next.compareAtPrice = origDollars;
+      if ("regular_price" in entity) next.regular_price = origDollars;
+    }
+    if (pusd > 0) {
+      next.campaign_original_price_usd = pusd;
+      next.compare_at_price_usd = pusd;
+      next.price_usd = priceDollars(pusd);
+    }
+    if (pmin > 0) {
+      next.campaign_original_price_min = pmin;
+      next.compare_at_price_min = pmin;
+      next.price_min = priceDollars(pmin);
+    }
+    if (pmax > 0) {
+      next.campaign_original_price_max = pmax;
+      next.compare_at_price_max = pmax;
+      next.price_max = priceDollars(pmax);
+    }
+    if (pminUsd > 0) {
+      next.campaign_original_price_min_usd = pminUsd;
+      next.compare_at_price_min_usd = pminUsd;
+      next.price_min_usd = priceDollars(pminUsd);
+    }
+    if (pmaxUsd > 0) {
+      next.campaign_original_price_max_usd = pmaxUsd;
+      next.compare_at_price_max_usd = pmaxUsd;
+      next.price_max_usd = priceDollars(pmaxUsd);
+    }
+    return tag(next, originalCents);
+  }
+
+  function applyToGloveChoice(choice) {
+    if (!choice || typeof choice !== "object" || !Array.isArray(choice.variants)) return choice;
+    var choiceDiscounted = choice.variants.some(hasOwnPreExistingDiscount);
+    if (choiceDiscounted) return choice;
+    var nextVars = choice.variants.map(applyToEntity);
+    var nextChoice = clone(choice);
+    nextChoice.variants = nextVars;
+    return nextChoice;
+  }
+
+  function applyToProduct(product) {
+    if (!product || typeof product !== "object") return product;
+    if (!isActive()) return stripFromProduct(product);
+    if (product.campaign_id === ID) return product;
+
+    if (Array.isArray(product.choices) && product.choices.length) {
+      var nextModel = clone(product);
+      nextModel.choices = product.choices.map(applyToGloveChoice);
+      if (product.reference && typeof product.reference === "object") {
+        nextModel.reference = applyToEntity(product.reference);
+      }
+      return tag(nextModel, 0);
+    }
+
+    var discounted = hasPreExistingDiscount(product);
+    if (discounted) return product;
+
+    var next = applyToEntity(product);
+    if (Array.isArray(product.variants) && product.variants.length && typeof product.variants[0] === "object") {
+      var mappedVars = product.variants.map(applyToEntity);
+      if (next === product) next = clone(product);
+      next.variants = mappedVars;
+      var priced = mappedVars.map(function (v) { return int(v && v.price_cents); }).filter(Boolean);
+      if (priced.length && int(next.price_cents)) {
+        next.price_min_cents = Math.min.apply(Math, priced);
+        next.price_max_cents = Math.max.apply(Math, priced);
+      }
+    }
+    if (Array.isArray(product.members) && product.members.length) {
+      if (next === product) next = clone(product);
+      next.members = product.members.map(applyToEntity);
+    }
+    if (Array.isArray(product.colors) && product.colors.length && typeof product.colors[0] === "object" && ("price_min" in product.colors[0] || "images" in product.colors[0])) {
+      if (next === product) next = clone(product);
+      next.colors = product.colors.map(function (c) {
+        return c && typeof c === "object" && c.price_min != null ? applyToEntity(c) : c;
+      });
+    }
+    if (product.glove_model && Array.isArray(product.glove_model.choices)) {
+      if (next === product) next = clone(product);
+      var gm = clone(product.glove_model);
+      gm.choices = product.glove_model.choices.map(applyToGloveChoice);
+      next.glove_model = gm;
+    }
+    return next;
+  }
+
+  function stripEntity(entity) {
+    if (!entity || typeof entity !== "object" || entity.campaign_id !== ID) return entity;
+    var next = clone(entity);
+    var origCents = int(entity.campaign_original_price_cents);
+    if (origCents && "price_cents" in next) {
+      next.price_cents = origCents;
+      next.compare_at_price_cents = null;
+      next.regular_price_cents = origCents;
+      if ("compareAtPriceCents" in next) next.compareAtPriceCents = null;
+      if ("compare_at_cents" in next) next.compare_at_cents = 0;
+    }
+    if (int(entity.campaign_original_price_min_cents)) next.price_min_cents = int(entity.campaign_original_price_min_cents);
+    if (int(entity.campaign_original_price_max_cents)) next.price_max_cents = int(entity.campaign_original_price_max_cents);
+    if (origCents && "price" in next) {
+      var origD = Number((origCents / 100).toFixed(2));
+      next.price = typeof entity.price === "string" ? origD.toFixed(2) : origD;
+      if ("on_sale" in next) {
+        next.on_sale = false;
+        next.compare_at = null;
+        next.discount_pct = 0;
+      }
+      if ("compare_at_price" in next) next.compare_at_price = null;
+      if ("compareAtPrice" in next) next.compareAtPrice = null;
+    }
+    if (entity.campaign_original_price_usd != null) {
+      next.price_usd = entity.campaign_original_price_usd;
+      next.compare_at_price_usd = null;
+    }
+    if (entity.campaign_original_price_min != null) {
+      next.price_min = entity.campaign_original_price_min;
+      next.compare_at_price_min = null;
+    }
+    if (entity.campaign_original_price_max != null) {
+      next.price_max = entity.campaign_original_price_max;
+      next.compare_at_price_max = null;
+    }
+    if (entity.campaign_original_price_min_usd != null) {
+      next.price_min_usd = entity.campaign_original_price_min_usd;
+      next.compare_at_price_min_usd = null;
+    }
+    if (entity.campaign_original_price_max_usd != null) {
+      next.price_max_usd = entity.campaign_original_price_max_usd;
+      next.compare_at_price_max_usd = null;
+    }
+    delete next.campaign_id;
+    delete next.campaign_discount_pct;
+    delete next.campaign_badge;
+    delete next.campaign_original_price_cents;
+    delete next.campaign_original_price_min_cents;
+    delete next.campaign_original_price_max_cents;
+    delete next.campaign_original_price_usd;
+    delete next.campaign_original_price_min;
+    delete next.campaign_original_price_max;
+    delete next.campaign_original_price_min_usd;
+    delete next.campaign_original_price_max_usd;
+    return next;
+  }
+
+  function stripFromProduct(product) {
+    if (!product || typeof product !== "object") return product;
+    var next = stripEntity(product);
+    if (Array.isArray(next.choices)) {
+      next = next === product ? clone(product) : next;
+      next.choices = next.choices.map(function (c) {
+        if (!c || !Array.isArray(c.variants)) return c;
+        var nc = clone(c);
+        nc.variants = c.variants.map(stripEntity);
+        return nc;
+      });
+    }
+    if (Array.isArray(next.variants)) {
+      next = next === product ? clone(product) : next;
+      next.variants = next.variants.map(stripEntity);
+    }
+    if (Array.isArray(next.members)) {
+      next = next === product ? clone(product) : next;
+      next.members = next.members.map(stripEntity);
+    }
+    if (Array.isArray(next.colors)) {
+      next = next === product ? clone(product) : next;
+      next.colors = next.colors.map(stripEntity);
+    }
+    return next;
+  }
+
+  function applyToList(list) {
+    if (!Array.isArray(list)) return list;
+    return list.map(applyToProduct);
+  }
+
+  function applyToPrice(price, compare) {
+    var p = int(price), c = int(compare);
+    if (!isActive() || !p || c > p) return { price_cents: p, compare_at_price_cents: c > p ? c : 0, campaign: false };
+    return { price_cents: priceCents(p), compare_at_price_cents: p, campaign: true };
+  }
+
+  root.AthletonicBFCM = {
+    id: ID,
+    pct: PCT,
+    badge: BADGE,
+    startsAtMs: STARTS_AT_MS,
+    endsAtMs: ENDS_AT_MS,
+    storeKey: STORE_KEY,
+    now: now,
+    isActive: isActive,
+    remainingMs: remainingMs,
+    writeSync: writeSync,
+    onStatusChange: onStatusChange,
+    priceCents: priceCents,
+    priceDollars: priceDollars,
+    hasPreExistingDiscount: hasPreExistingDiscount,
+    applyToProduct: applyToProduct,
+    applyToList: applyToList,
+    applyToPrice: applyToPrice,
+    stripFromProduct: stripFromProduct,
+  };
+})(typeof window !== "undefined" ? window : typeof globalThis !== "undefined" ? globalThis : null);
+/* BFCM-2026-CORE:END */
+
+/* BFCM-2026-BANNER:BEGIN — Server-synchronized global countdown timer + static PDP price enhancer */
+(function () {
+  "use strict";
+  if (typeof window === "undefined" || typeof document === "undefined" || !window.AthletonicBFCM) return;
+
+  var bfcm = window.AthletonicBFCM;
+  var bannerEl = null;
+  var timerNode = null;
+  var tickInterval = null;
+  var syncInterval = null;
+
+  var EXCLUDED_PATHS = /^\/(?:es\/)?(?:login|account|order-tracking|order-confirmation|admin|terms|privacy|ads-privacy-choices|cookie-preferences|accessibility|do-not-sell|contact|help|shipping|returns|about|careers|press|science|sustainability|athletonic-cares|sell-on-athletonic|affiliate|advertise|vendor|coaches|gyms|gift-cards)(?:\/|\.html|$)/i;
+
+  function isPdpPage() {
+    return Boolean(
+      document.querySelector("[data-brand-product], [data-pdp-price-row], [data-sports-price], [data-shoe-price], [data-restored-product-id]") ||
+      (document.querySelector("[data-product-page]") && !document.querySelector("[data-product-page]").hidden)
+    );
+  }
+
+  function isPdpEligible() {
+    var bootNode = document.getElementById("brand-product-data");
+    if (bootNode) {
+      try {
+        var rawBoot = JSON.parse(bootNode.textContent || "null");
+        if (rawBoot) {
+          if (rawBoot.campaign_id === bfcm.id) return true;
+          if (bfcm.hasPreExistingDiscount(rawBoot)) return false;
+          return true;
+        }
+      } catch (e) {}
+    }
+    var priceRow = document.querySelector("[data-pdp-price-row]");
+    if (priceRow) {
+      var basePrice = Number(priceRow.getAttribute("data-base-price-cents") || 0);
+      var baseCompare = Number(priceRow.getAttribute("data-base-compare-cents") || 0);
+      if (basePrice > 0 && baseCompare > basePrice && priceRow.getAttribute("data-bfcm-applied") !== "1") {
+        return false;
+      }
+      return true;
+    }
+    var sportsCmp = document.querySelector("[data-sports-compare]");
+    var sportsPrice = document.querySelector("[data-sports-price]");
+    if (sportsPrice && sportsCmp && !sportsCmp.hidden) {
+      var badge = sportsPrice.parentElement && sportsPrice.parentElement.querySelector(".deal-pct");
+      if (badge && badge.textContent.trim() !== "-30%") return false;
+    }
+    return true;
+  }
+
+  function shouldShowBanner() {
+    if (!bfcm.isActive()) return false;
+    var path = window.location.pathname || "/";
+    if (EXCLUDED_PATHS.test(path)) return false;
+    if (path === "/" || path === "/index.html" || path === "/es" || path === "/es/" || path === "/es/index.html") return true;
+    if (isPdpPage()) return isPdpEligible();
+    if (document.querySelector("[data-gloves-plp], [data-plp-grid], [data-brand-grid], .listing-sections, [data-catalog-page], #boxing-shoes-grid, #venum-products, [data-winning-section], .sports-grid, [data-slot-list], .product-card, .plp-card, .boxing-shoe-card")) {
+      return true;
+    }
+    return false;
+  }
+
+  function pad2(n) {
+    return n < 10 ? "0" + n : String(n);
+  }
+
+  function formatCountdown(ms) {
+    var totalSec = Math.max(0, Math.floor(ms / 1000));
+    var days = Math.floor(totalSec / 86400);
+    var hours = Math.floor((totalSec % 86400) / 3600);
+    var mins = Math.floor((totalSec % 3600) / 60);
+    var secs = totalSec % 60;
+    return pad2(days) + " : " + pad2(hours) + " : " + pad2(mins) + " : " + pad2(secs);
+  }
+
+  function ensureStyles() {
+    if (document.getElementById("athletonic-bfcm-2026-styles")) return;
+    var style = document.createElement("style");
+    style.id = "athletonic-bfcm-2026-styles";
+    style.textContent =
+      ".bfcm-2026-banner{background:linear-gradient(90deg,#0b0f17 0%,#151c28 50%,#0b0f17 100%);color:#ffffff;border-bottom:1px solid rgba(255,255,255,0.14);font-family:inherit;position:relative;z-index:35;}" +
+      ".bfcm-2026-inner{max-width:1440px;margin:0 auto;padding:8px 16px;display:flex; flex-wrap:wrap;align-items:center;justify-content:center;gap:10px 18px;text-align:center;font-size:0.78rem;letter-spacing:0.06em;text-transform:uppercase;line-height:1.35;}" +
+      ".bfcm-2026-tag{background:#e11d48;color:#fff;font-weight:800;padding:3px 9px;border-radius:3px;letter-spacing:0.08em;display:inline-flex;align-items:center;gap:6px;box-shadow:0 1px 6px rgba(225,29,72,0.45);}" +
+      ".bfcm-2026-headline{font-weight:700;color:#f8fafc;}" +
+      ".bfcm-2026-timer-wrap{display:inline-flex;align-items:center;gap:7px;background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.16);padding:3px 10px;border-radius:4px;font-weight:700;color:#fde047;}" +
+      ".bfcm-2026-timer{font-variant-numeric:tabular-nums;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-weight:800;font-size:0.84rem;color:#ffffff;letter-spacing:0.04em;}" +
+      "@media (max-width:640px){.bfcm-2026-inner{padding:7px 10px;gap:6px 10px;font-size:0.70rem;}.bfcm-2026-timer{font-size:0.76rem;}}";
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function mountBanner() {
+    if (!shouldShowBanner()) {
+      removeBanner();
+      return;
+    }
+    ensureStyles();
+    if (!bannerEl) {
+      bannerEl = document.createElement("aside");
+      bannerEl.className = "bfcm-2026-banner";
+      bannerEl.setAttribute("role", "region");
+      bannerEl.setAttribute("aria-label", "Black Friday & Cyber Monday Promotion");
+      bannerEl.setAttribute("data-bfcm-2026-banner", "");
+      bannerEl.setAttribute("data-i18n-ignore", "");
+      bannerEl.setAttribute("data-currency-ignore", "");
+      bannerEl.innerHTML =
+        '<div class="bfcm-2026-inner">' +
+          '<span class="bfcm-2026-tag" data-bfcm-title>BLACK FRIDAY &amp; CYBER MONDAY</span>' +
+          '<span class="bfcm-2026-headline" data-bfcm-subtitle>30% OFF ALL REGULAR-PRICED PRODUCTS</span>' +
+          '<span class="bfcm-2026-timer-wrap"><span>ENDS IN:</span> <time class="bfcm-2026-timer" data-bfcm-countdown datetime="2026-11-30T23:59:59-05:00">' +
+            formatCountdown(bfcm.remainingMs()) +
+          "</time></span>" +
+        "</div>";
+      timerNode = bannerEl.querySelector("[data-bfcm-countdown]");
+    }
+    if (!bannerEl.isConnected) {
+      var header = document.querySelector("header.market-header");
+      if (header && header.parentNode) {
+        header.insertAdjacentElement("afterend", bannerEl);
+      } else if (document.body) {
+        document.body.insertBefore(bannerEl, document.body.firstChild);
+      }
+    }
+    updateTick();
+  }
+
+  function removeBanner() {
+    if (bannerEl && bannerEl.parentNode) {
+      bannerEl.parentNode.removeChild(bannerEl);
+    }
+  }
+
+  function enhanceStaticPdpDom() {
+    var priceRow = document.querySelector("[data-pdp-price-row]");
+    var priceEl = document.querySelector("[data-pdp-price]");
+    var compareEl = document.querySelector("[data-pdp-compare]");
+    var discountEl = document.querySelector("[data-pdp-discount]");
+    var addBtn = document.querySelector("[data-pdp-add-button]");
+    if (!priceRow || !priceEl) return;
+
+    var origBasePrice = Number(priceRow.getAttribute("data-bfcm-orig-price") || priceRow.getAttribute("data-base-price-cents") || 0);
+    var origBaseCompare = Number(priceRow.getAttribute("data-bfcm-orig-compare") || priceRow.getAttribute("data-base-compare-cents") || 0);
+    if (!priceRow.hasAttribute("data-bfcm-orig-price") && origBasePrice > 0) {
+      priceRow.setAttribute("data-bfcm-orig-price", String(origBasePrice));
+      priceRow.setAttribute("data-bfcm-orig-compare", String(origBaseCompare));
+    }
+
+    if (!bfcm.isActive()) {
+      if (priceRow.getAttribute("data-bfcm-applied") === "1" && origBasePrice > 0) {
+        priceRow.setAttribute("data-base-price-cents", String(origBasePrice));
+        priceRow.setAttribute("data-base-compare-cents", origBaseCompare > 0 ? String(origBaseCompare) : "");
+        priceRow.removeAttribute("data-bfcm-applied");
+        priceEl.textContent = "$" + (origBasePrice / 100).toFixed(2);
+        if (compareEl) {
+          compareEl.hidden = !(origBaseCompare > origBasePrice);
+          compareEl.textContent = origBaseCompare > origBasePrice ? "$" + (origBaseCompare / 100).toFixed(2) : "";
+        }
+        if (discountEl) {
+          discountEl.hidden = !(origBaseCompare > origBasePrice);
+          discountEl.textContent = origBaseCompare > origBasePrice ? "-" + Math.round((1 - origBasePrice / origBaseCompare) * 100) + "%" : "";
+        }
+        if (addBtn) addBtn.dataset.cartPrice = (origBasePrice / 100).toFixed(2);
+      }
+      return;
+    }
+
+    if (origBasePrice > 0 && !(origBaseCompare > origBasePrice)) {
+      var saleCents = bfcm.priceCents(origBasePrice);
+      priceRow.setAttribute("data-base-price-cents", String(saleCents));
+      priceRow.setAttribute("data-base-compare-cents", String(origBasePrice));
+      priceRow.setAttribute("data-bfcm-applied", "1");
+      var selects = Array.from(document.querySelectorAll("[data-pdp-variant]"));
+      var anySelected = selects.length > 0 && selects.every(function (s) { return Boolean(s.value); });
+      if (!anySelected) {
+        priceEl.textContent = "$" + (saleCents / 100).toFixed(2);
+        if (compareEl) {
+          compareEl.textContent = "$" + (origBasePrice / 100).toFixed(2);
+          compareEl.hidden = false;
+        }
+        if (discountEl) {
+          discountEl.textContent = "-30%";
+          discountEl.hidden = false;
+        }
+        if (addBtn) addBtn.dataset.cartPrice = (saleCents / 100).toFixed(2);
+      }
+    }
+  }
+
+  function updateTick() {
+    var rem = bfcm.remainingMs();
+    if (rem <= 0 || !bfcm.isActive()) {
+      removeBanner();
+      enhanceStaticPdpDom();
+      return;
+    }
+    if (timerNode) {
+      timerNode.textContent = formatCountdown(rem);
+    }
+  }
+
+  function syncWithServer() {
+    if (typeof fetch !== "function") return;
+    fetch("/api/catalog/products?campaign_status=1", { cache: "no-store" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (data) {
+        if (data && data.campaign) {
+          bfcm.writeSync(data.campaign);
+          mountBanner();
+          enhanceStaticPdpDom();
+        }
+      })
+      .catch(function () {});
+  }
+
+  bfcm.onStatusChange(function () {
+    mountBanner();
+    enhanceStaticPdpDom();
+    if (window.AthletonicCart && typeof window.AthletonicCart.refreshVisibleCatalogCards === "function") {
+      window.AthletonicCart.refreshVisibleCatalogCards();
+    }
+  });
+
+  function initBanner() {
+    enhanceStaticPdpDom();
+    mountBanner();
+    syncWithServer();
+    if (!tickInterval) tickInterval = setInterval(updateTick, 1000);
+    if (!syncInterval) syncInterval = setInterval(syncWithServer, 60000);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initBanner);
+  } else {
+    initBanner();
+  }
+})();
+/* BFCM-2026-BANNER:END */
+
+/* Premium storefront navigation: changes only the shared upper category menu. */
+(function () {
+  'use strict';
+  const markup = "<details class=\"department-submenu premium-nav-dropdown\" data-premium-menu=\"shoes\" name=\"premium-navigation\"><summary aria-controls=\"premium-nav-shoes\" aria-expanded=\"false\">SHOES</summary><div class=\"department-submenu-panel premium-nav-panel\" id=\"premium-nav-shoes\"><div class=\"premium-nav-panel-heading\"><span>Shoes</span><a href=\"/shoes\">Shop all shoes<span aria-hidden=\"true\">↗</span></a></div><div class=\"department-menu-collections\"><div class=\"department-menu-group\"><p>SHOP SHOES</p><a href=\"/shoes\">All shoes</a><a href=\"/running-shoes\">Running shoes</a><a href=\"/training-shoes\">Training shoes</a><a href=\"/boxing-shoes\">Boxing shoes</a></div><div class=\"department-menu-group\"><p>SHOP BY FIT</p><a href=\"/mens-running-shoes\">Men’s shoes</a><a href=\"/womens-running-shoes\">Women’s shoes</a><a href=\"/kids-shoes\">Kids’ shoes</a></div></div></div></details><details class=\"department-submenu premium-nav-dropdown\" data-premium-menu=\"clothing\" name=\"premium-navigation\"><summary aria-controls=\"premium-nav-clothing\" aria-expanded=\"false\">CLOTHING</summary><div class=\"department-submenu-panel premium-nav-panel\" id=\"premium-nav-clothing\"><div class=\"premium-nav-panel-heading\"><span>Clothing</span><a href=\"/training-apparel\">Shop all clothing<span aria-hidden=\"true\">↗</span></a></div><div class=\"department-menu-collections\"><div class=\"department-menu-group\"><p>APPAREL &amp; STREETWEAR</p><a href=\"/training-apparel\">Training apparel</a><a href=\"/fight-clothing\">Fight clothing</a><a href=\"/shirts\">Shirts &amp; tees</a><a href=\"/muay-thai-shorts\">Muay Thai shorts</a></div><div class=\"department-menu-group\"><p>FEATURED LABELS</p><a href=\"/47-brand\">’47 Brand</a><a href=\"/ed-hardy\">Ed Hardy</a><a href=\"/hoodrich\">Hoodrich</a><a href=\"/juicy-couture\">Juicy Couture</a><a href=\"/new-era\">New Era</a><a href=\"/pro-standard\">Pro Standard</a><a href=\"/von-dutch\">Von Dutch</a></div></div></div></details><details class=\"department-submenu premium-nav-dropdown\" data-premium-menu=\"brands\" name=\"premium-navigation\"><summary aria-controls=\"premium-nav-brands\" aria-expanded=\"false\">BRANDS</summary><div class=\"department-submenu-panel premium-nav-panel\" id=\"premium-nav-brands\"><div class=\"premium-nav-panel-heading\"><span>Brands</span><a href=\"/brands\">View all brands<span aria-hidden=\"true\">↗</span></a></div><div class=\"department-menu-collections\"><div class=\"department-menu-group\"><p>FOOTWEAR & ACTIVEWEAR</p><a href=\"/nike-shoes\">Nike &amp; Jordan</a><a href=\"/on\">On</a><a href=\"/hoka-shoes\">HOKA</a><a href=\"/asics-shoes\">ASICS</a><a href=\"/brooks-shoes\">Brooks</a><a href=\"/new-balance-shoes\">New Balance</a><a href=\"/puma\">Puma</a><a href=\"/saucony\">Saucony</a></div><div class=\"department-menu-group\"><p>CLOTHING & HEADWEAR</p><a href=\"/47-brand\">’47 Brand</a><a href=\"/ed-hardy\">Ed Hardy</a><a href=\"/hoodrich\">Hoodrich</a><a href=\"/juicy-couture\">Juicy Couture</a><a href=\"/new-era\">New Era</a><a href=\"/pro-standard\">Pro Standard</a><a href=\"/von-dutch\">Von Dutch</a></div><div class=\"department-menu-group\"><p>COMBAT BRANDS</p><a href=\"/boon\">Boon</a><a href=\"/cleto-reyes\">Cleto Reyes</a><a href=\"/fairtex\">Fairtex</a><a href=\"/primo\">Primo</a><a href=\"/top-king\">Top King</a><a href=\"/twins-special\">Twins Special</a></div></div></div></details><details class=\"department-submenu premium-nav-dropdown\" data-premium-menu=\"combat\" name=\"premium-navigation\"><summary aria-controls=\"premium-nav-combat\" aria-expanded=\"false\">COMBAT GEAR</summary><div class=\"department-submenu-panel premium-nav-panel\" id=\"premium-nav-combat\"><div class=\"premium-nav-panel-heading\"><span>Combat Gear</span><a href=\"/combat-sports\">Shop all combat gear<span aria-hidden=\"true\">↗</span></a></div><div class=\"department-menu-collections\"><div class=\"department-menu-group\"><p>EQUIPMENT &amp; PROTECTION</p><a href=\"/combat-sports\">All combat sports</a><a href=\"/boxing-gloves\">Boxing gloves</a><a href=\"/mma-gloves\">MMA gloves</a><a href=\"/shin-guards\">Shin guards</a><a href=\"/combat-gear\">Headgear &amp; shin guards</a><a href=\"/pads-punch-mitts\">Pads &amp; punch mitts</a><a href=\"/muay-thai-shorts\">Muay Thai shorts</a><a href=\"/fight-clothing\">Fight clothing</a><a href=\"/heavy-bags\">Heavy bags</a><a href=\"/gym-equipment\">Gym equipment</a><a href=\"/boxing-shoes\">Boxing shoes</a><a href=\"/kids\">Kids gear</a></div><div class=\"department-menu-group\"><p>COMBAT BRANDS</p><a href=\"/twins-special\">Twins Special</a><a href=\"/fairtex\">Fairtex</a><a href=\"/top-king\">Top King</a><a href=\"/cleto-reyes\">Cleto Reyes</a><a href=\"/boon\">Boon</a><a href=\"/primo\">Primo</a><a href=\"/windy\">Windy</a><a href=\"/raja-boxing\">Raja Boxing</a><a href=\"/venum\">Venum</a><a href=\"/everlast\">Everlast</a><a href=\"/hayabusa\">Hayabusa</a><a href=\"/rival-boxing\">Rival Boxing</a><a href=\"/winning\">Winning</a><a href=\"/ufc\">UFC</a></div></div></div></details>";
+  const markupEn = "<details class=\"department-submenu premium-nav-dropdown\" data-premium-menu=\"shoes\" name=\"premium-navigation\"><summary aria-controls=\"premium-nav-shoes\" aria-expanded=\"false\">SHOES</summary><div class=\"department-submenu-panel premium-nav-panel\" id=\"premium-nav-shoes\"><div class=\"premium-nav-panel-heading\"><span>Shoes</span><a href=\"/shoes\">Shop all shoes<span aria-hidden=\"true\">↗</span></a></div><div class=\"department-menu-collections\"><div class=\"department-menu-group\"><p>SHOP SHOES</p><a href=\"/shoes\">All shoes</a><a href=\"/running-shoes\">Running shoes</a><a href=\"/training-shoes\">Training shoes</a><a href=\"/boxing-shoes\">Boxing shoes</a></div><div class=\"department-menu-group\"><p>SHOP BY FIT</p><a href=\"/mens-running-shoes\">Men’s shoes</a><a href=\"/womens-running-shoes\">Women’s shoes</a><a href=\"/kids-shoes\">Kids’ shoes</a></div><div class=\"department-menu-group\"><p>FOOTWEAR BRANDS</p><a href=\"/nike\">Nike</a><a href=\"/jordan\">Jordan</a><a href=\"/on\">On</a><a href=\"/hoka\">HOKA</a><a href=\"/asics\">ASICS</a><a href=\"/brooks\">Brooks</a><a href=\"/new-balance\">New Balance</a><a href=\"/allbirds\">Allbirds</a></div></div></div></details><details class=\"department-submenu premium-nav-dropdown\" data-premium-menu=\"clothing\" name=\"premium-navigation\"><summary aria-controls=\"premium-nav-clothing\" aria-expanded=\"false\">CLOTHING</summary><div class=\"department-submenu-panel premium-nav-panel\" id=\"premium-nav-clothing\"><div class=\"premium-nav-panel-heading\"><span>Clothing</span><a href=\"/training-apparel\">Shop all clothing<span aria-hidden=\"true\">↗</span></a></div><div class=\"department-menu-collections\"><div class=\"department-menu-group\"><p>APPAREL &amp; STREETWEAR</p><a href=\"/training-apparel\">Training apparel</a><a href=\"/fight-clothing\">Fight clothing</a><a href=\"/shirts\">Shirts &amp; tees</a><a href=\"/muay-thai-shorts\">Muay Thai shorts</a></div><div class=\"department-menu-group\"><p>FEATURED LABELS</p><a href=\"/47-brand\">’47 Brand</a><a href=\"/alo-yoga\">Alo Yoga</a><a href=\"/ed-hardy\">Ed Hardy</a><a href=\"/hoodrich\">Hoodrich</a><a href=\"/juicy-couture\">Juicy Couture</a><a href=\"/marine-layer\">Marine Layer</a><a href=\"/new-era\">New Era</a><a href=\"/pro-standard\">Pro Standard</a><a href=\"/ralph-lauren\">Ralph Lauren</a><a href=\"/von-dutch\">Von Dutch</a></div></div></div></details><details class=\"department-submenu premium-nav-dropdown\" data-premium-menu=\"brands\" name=\"premium-navigation\"><summary aria-controls=\"premium-nav-brands\" aria-expanded=\"false\">BRANDS</summary><div class=\"department-submenu-panel premium-nav-panel\" id=\"premium-nav-brands\"><div class=\"premium-nav-panel-heading\"><span>Brands</span><a href=\"/brands\">View all 174 brands<span aria-hidden=\"true\">↗</span></a></div><div class=\"department-menu-collections\"><div class=\"department-menu-group\"><p>FOOTWEAR &amp; ACTIVEWEAR</p><a href=\"/nike\">Nike</a><a href=\"/jordan\">Jordan</a><a href=\"/adidas\">adidas</a><a href=\"/on\">On</a><a href=\"/hoka\">HOKA</a><a href=\"/asics\">ASICS</a><a href=\"/brooks\">Brooks</a><a href=\"/new-balance\">New Balance</a><a href=\"/puma\">Puma</a><a href=\"/saucony\">Saucony</a><a href=\"/allbirds\">Allbirds</a><a href=\"/under-armour\">Under Armour</a></div><div class=\"department-menu-group\"><p>CLOTHING &amp; HEADWEAR</p><a href=\"/47-brand\">’47 Brand</a><a href=\"/alo-yoga\">Alo Yoga</a><a href=\"/ed-hardy\">Ed Hardy</a><a href=\"/hoodrich\">Hoodrich</a><a href=\"/juicy-couture\">Juicy Couture</a><a href=\"/marine-layer\">Marine Layer</a><a href=\"/new-era\">New Era</a><a href=\"/pro-standard\">Pro Standard</a><a href=\"/ralph-lauren\">Ralph Lauren</a><a href=\"/the-north-face\">The North Face</a><a href=\"/von-dutch\">Von Dutch</a></div><div class=\"department-menu-group\"><p>COMBAT BRANDS</p><a href=\"/fairtex\">Fairtex</a><a href=\"/twins-special\">Twins Special</a><a href=\"/cleto-reyes\">Cleto Reyes</a><a href=\"/top-king\">Top King</a><a href=\"/boon\">Boon</a><a href=\"/venum\">Venum</a><a href=\"/everlast\">Everlast</a><a href=\"/hayabusa\">Hayabusa</a><a href=\"/winning\">Winning</a><a href=\"/ufc\">UFC</a><a href=\"/primo\">Primo</a><a href=\"/raja-boxing\">Raja Boxing</a><a href=\"/windy\">Windy</a><a href=\"/rival-boxing\">Rival Boxing</a></div></div></div></details><details class=\"department-submenu premium-nav-dropdown\" data-premium-menu=\"combat\" name=\"premium-navigation\"><summary aria-controls=\"premium-nav-combat\" aria-expanded=\"false\">COMBAT GEAR</summary><div class=\"department-submenu-panel premium-nav-panel\" id=\"premium-nav-combat\"><div class=\"premium-nav-panel-heading\"><span>Combat Gear</span><a href=\"/combat-sports\">Shop all combat gear<span aria-hidden=\"true\">↗</span></a></div><div class=\"department-menu-collections\"><div class=\"department-menu-group\"><p>EQUIPMENT &amp; PROTECTION</p><a href=\"/combat-sports\">All combat sports</a><a href=\"/boxing-gloves\">Boxing gloves</a><a href=\"/mma-gloves\">MMA gloves</a><a href=\"/shin-guards\">Shin guards</a><a href=\"/combat-gear\">Headgear &amp; shin guards</a><a href=\"/pads-punch-mitts\">Pads &amp; punch mitts</a><a href=\"/muay-thai-shorts\">Muay Thai shorts</a><a href=\"/fight-clothing\">Fight clothing</a><a href=\"/heavy-bags\">Heavy bags</a><a href=\"/gym-equipment\">Gym equipment</a><a href=\"/boxing-shoes\">Boxing shoes</a><a href=\"/kids\">Kids gear</a></div><div class=\"department-menu-group\"><p>COMBAT BRANDS</p><a href=\"/twins-special\">Twins Special</a><a href=\"/fairtex\">Fairtex</a><a href=\"/top-king\">Top King</a><a href=\"/cleto-reyes\">Cleto Reyes</a><a href=\"/boon\">Boon</a><a href=\"/primo\">Primo</a><a href=\"/windy\">Windy</a><a href=\"/raja-boxing\">Raja Boxing</a><a href=\"/venum\">Venum</a><a href=\"/everlast\">Everlast</a><a href=\"/hayabusa\">Hayabusa</a><a href=\"/rival-boxing\">Rival Boxing</a><a href=\"/winning\">Winning</a><a href=\"/ufc\">UFC</a></div></div></div></details>";
+  const markupEs = "<details class=\"department-submenu premium-nav-dropdown\" data-premium-menu=\"shoes\" name=\"premium-navigation\"><summary aria-controls=\"premium-nav-shoes\" aria-expanded=\"false\">CALZADO</summary><div class=\"department-submenu-panel premium-nav-panel\" id=\"premium-nav-shoes\"><div class=\"premium-nav-panel-heading\"><span>Calzado</span><a href=\"/es/shoes\">Ver todo el calzado<span aria-hidden=\"true\">↗</span></a></div><div class=\"department-menu-collections\"><div class=\"department-menu-group\"><p>COMPRAR CALZADO</p><a href=\"/es/shoes\">Todo el calzado</a><a href=\"/es/running-shoes\">Calzado de running</a><a href=\"/es/training-shoes\">Calzado de entrenamiento</a><a href=\"/es/boxing-shoes\">Botas de boxeo</a></div><div class=\"department-menu-group\"><p>POR CATEGORÍA</p><a href=\"/es/mens-running-shoes\">Calzado de hombre</a><a href=\"/es/womens-running-shoes\">Calzado de mujer</a><a href=\"/es/kids-shoes\">Calzado infantil</a></div><div class=\"department-menu-group\"><p>MARCAS DE CALZADO</p><a href=\"/es/nike\">Nike</a><a href=\"/es/jordan\">Jordan</a><a href=\"/es/on\">On</a><a href=\"/es/hoka\">HOKA</a><a href=\"/es/asics\">ASICS</a><a href=\"/es/brooks\">Brooks</a><a href=\"/es/new-balance\">New Balance</a><a href=\"/es/allbirds\">Allbirds</a></div></div></div></details><details class=\"department-submenu premium-nav-dropdown\" data-premium-menu=\"clothing\" name=\"premium-navigation\"><summary aria-controls=\"premium-nav-clothing\" aria-expanded=\"false\">ROPA</summary><div class=\"department-submenu-panel premium-nav-panel\" id=\"premium-nav-clothing\"><div class=\"premium-nav-panel-heading\"><span>Ropa</span><a href=\"/es/training-apparel\">Ver toda la ropa<span aria-hidden=\"true\">↗</span></a></div><div class=\"department-menu-collections\"><div class=\"department-menu-group\"><p>ROPA Y STREETWEAR</p><a href=\"/es/training-apparel\">Ropa de entrenamiento</a><a href=\"/es/fight-clothing\">Ropa de combate</a><a href=\"/es/shirts\">Camisetas y polos</a><a href=\"/es/muay-thai-shorts\">Shorts de Muay Thai</a></div><div class=\"department-menu-group\"><p>MARCAS DESTACADAS</p><a href=\"/es/47-brand\">’47 Brand</a><a href=\"/es/alo-yoga\">Alo Yoga</a><a href=\"/es/ed-hardy\">Ed Hardy</a><a href=\"/es/hoodrich\">Hoodrich</a><a href=\"/es/juicy-couture\">Juicy Couture</a><a href=\"/es/marine-layer\">Marine Layer</a><a href=\"/es/new-era\">New Era</a><a href=\"/es/pro-standard\">Pro Standard</a><a href=\"/es/ralph-lauren\">Ralph Lauren</a><a href=\"/es/von-dutch\">Von Dutch</a></div></div></div></details><details class=\"department-submenu premium-nav-dropdown\" data-premium-menu=\"brands\" name=\"premium-navigation\"><summary aria-controls=\"premium-nav-brands\" aria-expanded=\"false\">MARCAS</summary><div class=\"department-submenu-panel premium-nav-panel\" id=\"premium-nav-brands\"><div class=\"premium-nav-panel-heading\"><span>Marcas</span><a href=\"/es/brands\">Ver las 174 marcas<span aria-hidden=\"true\">↗</span></a></div><div class=\"department-menu-collections\"><div class=\"department-menu-group\"><p>CALZADO Y ROPA DEPORTIVA</p><a href=\"/es/nike\">Nike</a><a href=\"/es/jordan\">Jordan</a><a href=\"/es/adidas\">adidas</a><a href=\"/es/on\">On</a><a href=\"/es/hoka\">HOKA</a><a href=\"/es/asics\">ASICS</a><a href=\"/es/brooks\">Brooks</a><a href=\"/es/new-balance\">New Balance</a><a href=\"/es/puma\">Puma</a><a href=\"/es/saucony\">Saucony</a><a href=\"/es/allbirds\">Allbirds</a><a href=\"/es/under-armour\">Under Armour</a></div><div class=\"department-menu-group\"><p>MODA Y GORRAS</p><a href=\"/es/47-brand\">’47 Brand</a><a href=\"/es/alo-yoga\">Alo Yoga</a><a href=\"/es/ed-hardy\">Ed Hardy</a><a href=\"/es/hoodrich\">Hoodrich</a><a href=\"/es/juicy-couture\">Juicy Couture</a><a href=\"/es/marine-layer\">Marine Layer</a><a href=\"/es/new-era\">New Era</a><a href=\"/es/pro-standard\">Pro Standard</a><a href=\"/es/ralph-lauren\">Ralph Lauren</a><a href=\"/es/the-north-face\">The North Face</a><a href=\"/es/von-dutch\">Von Dutch</a></div><div class=\"department-menu-group\"><p>MARCAS DE COMBATE</p><a href=\"/es/fairtex\">Fairtex</a><a href=\"/es/twins-special\">Twins Special</a><a href=\"/es/cleto-reyes\">Cleto Reyes</a><a href=\"/es/top-king\">Top King</a><a href=\"/es/boon\">Boon</a><a href=\"/es/venum\">Venum</a><a href=\"/es/everlast\">Everlast</a><a href=\"/es/hayabusa\">Hayabusa</a><a href=\"/es/winning\">Winning</a><a href=\"/es/ufc\">UFC</a><a href=\"/es/primo\">Primo</a><a href=\"/es/raja-boxing\">Raja Boxing</a><a href=\"/es/windy\">Windy</a><a href=\"/es/rival-boxing\">Rival Boxing</a></div></div></div></details><details class=\"department-submenu premium-nav-dropdown\" data-premium-menu=\"combat\" name=\"premium-navigation\"><summary aria-controls=\"premium-nav-combat\" aria-expanded=\"false\">EQUIPO DE COMBATE</summary><div class=\"department-submenu-panel premium-nav-panel\" id=\"premium-nav-combat\"><div class=\"premium-nav-panel-heading\"><span>Equipo de Combate</span><a href=\"/es/combat-sports\">Ver todo el equipo<span aria-hidden=\"true\">↗</span></a></div><div class=\"department-menu-collections\"><div class=\"department-menu-group\"><p>EQUIPO Y PROTECCIÓN</p><a href=\"/es/combat-sports\">Deportes de combate</a><a href=\"/es/boxing-gloves\">Guantes de boxeo</a><a href=\"/es/mma-gloves\">Guantes de MMA</a><a href=\"/es/shin-guards\">Espinilleras</a><a href=\"/es/combat-gear\">Espinilleras y cascos</a><a href=\"/es/pads-punch-mitts\">Paos y manoplas</a><a href=\"/es/muay-thai-shorts\">Shorts de Muay Thai</a><a href=\"/es/fight-clothing\">Ropa de combate</a><a href=\"/es/heavy-bags\">Sacos de boxeo</a><a href=\"/es/gym-equipment\">Equipo de gimnasio</a><a href=\"/es/boxing-shoes\">Botas de boxeo</a><a href=\"/es/kids\">Equipo infantil</a></div><div class=\"department-menu-group\"><p>MARCAS DE COMBATE</p><a href=\"/es/twins-special\">Twins Special</a><a href=\"/es/fairtex\">Fairtex</a><a href=\"/es/top-king\">Top King</a><a href=\"/es/cleto-reyes\">Cleto Reyes</a><a href=\"/es/boon\">Boon</a><a href=\"/es/primo\">Primo</a><a href=\"/es/windy\">Windy</a><a href=\"/es/raja-boxing\">Raja Boxing</a><a href=\"/es/venum\">Venum</a><a href=\"/es/everlast\">Everlast</a><a href=\"/es/hayabusa\">Hayabusa</a><a href=\"/es/rival-boxing\">Rival Boxing</a><a href=\"/es/winning\">Winning</a><a href=\"/es/ufc\">UFC</a></div></div></div></details>";
+  function mountNavigation() {
+    const isEs = /^es\b/i.test(document.documentElement.lang || '') || /^\/es(?:\/|$)/.test(window.location.pathname || '');
+    const markup = isEs ? markupEs : markupEn;
+    document.querySelectorAll('nav.department-nav').forEach(function (nav) {
+      if (nav.hasAttribute('data-premium-navigation')) return;
+      nav.setAttribute('data-premium-navigation', '');
+      nav.setAttribute('aria-label', 'Shop navigation');
+      nav.setAttribute('aria-label', isEs ? 'Navegación de tienda' : 'Shop navigation');
+      nav.innerHTML = markup;
+      const menus = Array.from(nav.querySelectorAll('details'));
+      const desktopHover = window.matchMedia('(min-width: 761px) and (hover: hover)');
+      let closeTimer;
+      function closeMenus(except) {
+        menus.forEach(function (menu) { if (menu !== except) menu.open = false; });
+      }
+      function placePanels() {
+        const rect = nav.getBoundingClientRect();
+        nav.style.setProperty('--premium-nav-panel-top', rect.bottom + 'px');
+        nav.style.setProperty('--premium-nav-panel-height', Math.max(180, window.innerHeight - rect.bottom - 20) + 'px');
+      }
+      menus.forEach(function (menu) {
+        const summary = menu.querySelector('summary');
+        summary.addEventListener('click', function (event) {
+          if (desktopHover.matches && menu.open && menu.dataset.openedByHover === '1') {
+            event.preventDefault();
+            delete menu.dataset.openedByHover;
+          }
+        });
+        menu.addEventListener('toggle', function () {
+          summary.setAttribute('aria-expanded', String(menu.open));
+          if (menu.open) {
+            placePanels();
+            closeMenus(menu);
+            document.querySelectorAll('.header-locale-menu, .header-currency-menu').forEach(function (m) { m.hidden = true; });
+            document.querySelectorAll('.header-locale-button[aria-expanded], .header-currency-button[aria-expanded]').forEach(function (b) { b.setAttribute('aria-expanded', 'false'); });
+          } else {
+            delete menu.dataset.openedByHover;
+          }
+        });
+        menu.addEventListener('mouseenter', function () {
+          if (!desktopHover.matches) return;
+          clearTimeout(closeTimer); placePanels(); closeMenus(menu);
+          if (!menu.open) menu.dataset.openedByHover = '1';
+          menu.open = true;
+        });
+        menu.addEventListener('mouseleave', function () {
+          if (desktopHover.matches) closeTimer = setTimeout(function () { menu.open = false; delete menu.dataset.openedByHover; }, 160);
+        });
+      });
+      nav.addEventListener('keydown', function (event) {
+        if (event.key === 'Escape') {
+          const open = menus.find(function (menu) { return menu.open; });
+          closeMenus(); if (open) open.querySelector('summary').focus();
+        }
+      });
+      document.addEventListener('click', function (event) { if (!nav.contains(event.target)) closeMenus(); });
+      window.addEventListener('resize', function () { closeMenus(); placePanels(); }, { passive: true });
+      window.addEventListener('scroll', function () { if (menus.some(function (menu) { return menu.open; })) placePanels(); }, { passive: true });
+      nav.querySelectorAll('a').forEach(function (a) {
+        if (a.getAttribute('href') === window.location.pathname) a.setAttribute('aria-current', 'page');
+      });
+      placePanels();
+    });
+  }
+  if (!document.getElementById('premium-navigation-css')) {
+    const css = document.createElement('link'); css.id = 'premium-navigation-css'; css.rel = 'stylesheet'; css.href = '/assets/store-navigation.css?v=20261113-1'; document.head.appendChild(css);
+  }
+  mountNavigation();
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mountNavigation, { once: true });
+})();
+
 /*
  * Shared client runtime for Athletonic.
  *
@@ -24,22 +723,61 @@
     Array.from((root || document).querySelectorAll(selector));
 
   function pagePathPrefix() {
-    return /\/(pages|product)\//.test(window.location.pathname) ? "../" : "./";
+    // Public assets and product routes live at the origin root, including
+    // brand product URLs with two path segments below /product/.
+    return "/";
+  }
+
+  function publicProductSlug(id) {
+    return normalizeProductId(id)
+      .replace(/^official-/, "")
+      .replace(/^(raja|twins|fairtex|boon|topking|primo|yokkao)-\1-/, "$1-");
   }
 
   function primaryProductHref(product) {
-    const id = normalizeProductId(product && product.id);
-    const pdpHref = pagePathPrefix() + "product/" + encodeURIComponent(id) + ".html";
-    // External product URLs are source/reference data. They become the primary
-    // click destination only for an explicitly external-only record.
-    if (product && product.external_only === true && product.has_pdp === false && product.url) {
-      return product.url;
+    if (/^(?:\/product\/(?:hayabusa|everlast|cleto-reyes|other-brands)\/[^/]+|\/venum\/[^/]+)$/.test(product && product.public_product_url || '')) return product.public_product_url;
+    if (product && typeof product.url === "string" && /^\/venum\/[^/]+$/.test(product.url)) return product.url;
+    const pub = String((product && product.public_product_url) || "").trim();
+    if (/^(?:\/product\/(?:hayabusa|everlast|cleto-reyes|other-brands|ufc|fairtex|twins-special|winning|rival-boxing)\/[^/]+|\/venum\/[^/]+|\/sports\/[a-z0-9-]+\/[a-z0-9-]+)$/.test(pub)) {
+      return pub;
     }
+    const rawUrl = String((product && product.url) || "").trim();
+    if (/^(?:\/product\/(?:hayabusa|everlast|cleto-reyes|other-brands|ufc|fairtex|twins-special|winning|rival-boxing)\/[^/]+|\/venum\/[^/]+|\/sports\/[a-z0-9-]+\/[a-z0-9-]+)$/.test(rawUrl)) {
+      return rawUrl;
+    }
+    if (rawUrl.startsWith("/product/")) {
+      return rawUrl.replace(/\.html$/i, "");
+    }
+    const id = normalizeProductId(product && product.id);
+    const pdpHref = pagePathPrefix() + "product/" + encodeURIComponent(publicProductSlug(id));
     return pdpHref;
   }
 
   function ensureMobileBottomNav() {
-    if (document.querySelector(".mobile-bottom-nav")) return;
+    const existingNav = document.querySelector(".mobile-bottom-nav");
+    if (existingNav) {
+      if (!existingNav.querySelector("[data-account-open]")) {
+        const legacyDeals = Array.from(existingNav.children).find((item) =>
+          /deals/i.test(item.textContent || "")
+        );
+        const accountButton = document.createElement("button");
+        accountButton.type = "button";
+        accountButton.setAttribute("data-account-open", "");
+        accountButton.setAttribute("aria-haspopup", "dialog");
+        accountButton.setAttribute("aria-controls", "account-panel");
+        accountButton.setAttribute("aria-expanded", "false");
+        accountButton.setAttribute("aria-label", "Open account panel");
+        accountButton.innerHTML =
+          '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+            '<circle cx="12" cy="12" r="10"></circle>' +
+            '<circle cx="12" cy="10" r="3"></circle>' +
+            '<path d="M7 20.4a5.5 5.5 0 0 1 10 0"></path>' +
+          '</svg><span>Account</span>';
+        if (legacyDeals) legacyDeals.replaceWith(accountButton);
+        else existingNav.insertBefore(accountButton, existingNav.lastElementChild);
+      }
+      return;
+    }
     if (/\/pages\/admin\//.test(window.location.pathname)) return;
 
     const pathPrefix = pagePathPrefix();
@@ -55,23 +793,13 @@
         '</svg>' +
         '<span>Home</span>' +
       '</a>' +
-      '<a href="#department-nav" aria-label="Categories">' +
+      '<a href="#department-nav" data-mobile-categories aria-label="Categories">' +
         '<svg viewBox="0 0 24 24" aria-hidden="true">' +
           '<path d="M4 6h16"></path>' +
           '<path d="M4 12h16"></path>' +
           '<path d="M4 18h16"></path>' +
         '</svg>' +
         '<span>Categories</span>' +
-      '</a>' +
-      '<a href="' + pathPrefix + 'pages/daily-deals.html" aria-label="Deals">' +
-        '<svg viewBox="0 0 24 24" aria-hidden="true">' +
-          '<path d="M20 12v7a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-7"></path>' +
-          '<path d="M2 7h20v5H2z"></path>' +
-          '<path d="M12 7v13"></path>' +
-          '<path d="M12 7H7.5A2.5 2.5 0 1 1 10 4.5c0 1.5 2 2.5 2 2.5z"></path>' +
-          '<path d="M12 7h4.5A2.5 2.5 0 1 0 14 4.5c0 1.5-2 2.5-2 2.5z"></path>' +
-        '</svg>' +
-        '<span>Deals</span>' +
       '</a>' +
       '<button type="button" data-account-open aria-haspopup="dialog" aria-controls="account-panel" aria-expanded="false" aria-label="Open account panel">' +
         '<svg viewBox="0 0 24 24" aria-hidden="true">' +
@@ -93,8 +821,168 @@
     document.body.appendChild(nav);
   }
 
+  const mobileViewport = window.matchMedia("(max-width: 760px)");
+  const spanishStore = /^es\b/i.test(document.documentElement.lang) ||
+    /^\/es(?:\/|$)/.test(window.location.pathname);
+  const mobileText = spanishStore
+    ? { menu: "Categorías", close: "Cerrar categorías", home: "Inicio", shop: "Navegación de compra" }
+    : { menu: "Categories", close: "Close categories", home: "Home", shop: "Shop navigation" };
+  const mobileShopSections = [
+    {
+      label: spanishStore ? "Zapatillas" : "Sneakers",
+      href: spanishStore ? "/es/shoes" : "/shoes",
+      links: [
+        [spanishStore ? "Todas las zapatillas" : "All sneakers", spanishStore ? "/es/shoes" : "/shoes"],
+        [spanishStore ? "Para correr" : "Running", "/running-shoes"],
+        [spanishStore ? "Para entrenar" : "Training", "/training-shoes"],
+      ],
+    },
+    {
+      label: spanishStore ? "Ropa" : "Clothing",
+      href: "/training-apparel",
+      links: [
+        [spanishStore ? "Toda la ropa" : "All clothing", "/training-apparel"],
+        [spanishStore ? "Camisetas" : "Shirts & tees", "/shirts"],
+      ],
+    },
+    { label: spanishStore ? "Mujer" : "Women", href: "/women-clothing" },
+    {
+      label: spanishStore ? "Accesorios" : "Accessories",
+      href: "/shop-accessories",
+      links: [
+        [spanishStore ? "Todos los accesorios" : "All accessories", "/shop-accessories"],
+        [spanishStore ? "Lentes" : "Eyewear", "/eyewear"],
+        [spanishStore ? "Gorras" : "Hats", "/shop-accessories?category=Gorras"],
+      ],
+    },
+    { label: spanishStore ? "Marcas" : "Brands", href: spanishStore ? "/es/brands" : "/brands" },
+    {
+      label: spanishStore ? "Equipo de combate" : "Combat Gear",
+      href: spanishStore ? "/es/combat-sports" : "/combat-sports",
+      links: [
+        [spanishStore ? "Ver todo el equipo" : "All combat gear", spanishStore ? "/es/combat-sports" : "/combat-sports"],
+        [spanishStore ? "Guantes de boxeo" : "Boxing gloves", spanishStore ? "/es/boxing-gloves" : "/boxing-gloves"],
+        [spanishStore ? "Guantes de MMA" : "MMA gloves", spanishStore ? "/es/mma-gloves" : "/mma-gloves"],
+        [spanishStore ? "Espinilleras" : "Shin guards", spanishStore ? "/es/shin-guards" : "/shin-guards"],
+        [spanishStore ? "Espinilleras y cascos" : "Headgear & shin guards", spanishStore ? "/es/combat-gear" : "/combat-gear"],
+        [spanishStore ? "Paos y manoplas" : "Pads & punch mitts", spanishStore ? "/es/pads-punch-mitts" : "/pads-punch-mitts"],
+        [spanishStore ? "Shorts de Muay Thai" : "Muay Thai shorts", spanishStore ? "/es/muay-thai-shorts" : "/muay-thai-shorts"],
+        [spanishStore ? "Ropa de combate" : "Fight clothing", spanishStore ? "/es/fight-clothing" : "/fight-clothing"],
+        [spanishStore ? "Sacos de boxeo" : "Heavy bags", spanishStore ? "/es/heavy-bags" : "/heavy-bags"],
+        [spanishStore ? "Equipo de gimnasio" : "Gym equipment", spanishStore ? "/es/gym-equipment" : "/gym-equipment"],
+        [spanishStore ? "Botas de boxeo" : "Boxing shoes", spanishStore ? "/es/boxing-shoes" : "/boxing-shoes"],
+        [spanishStore ? "Equipo infantil" : "Kids gear", spanishStore ? "/es/kids" : "/kids"],
+        ["Twins Special", spanishStore ? "/es/twins-special" : "/twins-special"],
+        ["Fairtex", spanishStore ? "/es/fairtex" : "/fairtex"],
+        ["Top King", spanishStore ? "/es/top-king" : "/top-king"],
+        ["Cleto Reyes", spanishStore ? "/es/cleto-reyes" : "/cleto-reyes"],
+        ["Boon", spanishStore ? "/es/boon" : "/boon"],
+        ["Primo", spanishStore ? "/es/primo" : "/primo"],
+        ["Windy", spanishStore ? "/es/windy" : "/windy"],
+        ["Raja Boxing", spanishStore ? "/es/raja-boxing" : "/raja-boxing"],
+        ["Venum", spanishStore ? "/es/venum" : "/venum"],
+        ["Everlast", spanishStore ? "/es/everlast" : "/everlast"],
+        ["Hayabusa", spanishStore ? "/es/hayabusa" : "/hayabusa"],
+        ["Rival Boxing", spanishStore ? "/es/rival-boxing" : "/rival-boxing"],
+        ["Winning", spanishStore ? "/es/winning" : "/winning"],
+        ["UFC", spanishStore ? "/es/ufc" : "/ufc"],
+      ],
+    },
+  ];
+
+  function mobileShopLink(label, href) {
+    const current = window.location.pathname === href ? ' aria-current="page"' : "";
+    return '<a href="' + escapeMarkup(href) + '"' + current + '>' + escapeMarkup(label) + "</a>";
+  }
+
+  function ensureMobileShopBar() {
+    const desktopNav = $("[data-department-nav], nav.department-nav");
+    if (!desktopNav || desktopNav.hasAttribute("data-premium-navigation") || $("[data-mobile-shop-nav]")) return;
+    const bar = document.createElement("nav");
+    bar.className = "mobile-shop-nav";
+    bar.setAttribute("data-mobile-shop-nav", "");
+    bar.setAttribute("aria-label", mobileText.shop);
+    bar.innerHTML = [mobileShopSections[0], mobileShopSections[1], mobileShopSections[4], mobileShopSections[5]]
+      .filter(Boolean)
+      .map(({label, href}) => mobileShopLink(label, href))
+      .join("");
+    desktopNav.after(bar);
+    desktopNav.setAttribute("data-mobile-shop-source", "");
+  }
+
+  let mobileCategoryTrigger;
+  function closeMobileCategories(restoreFocus = false) {
+    const panel = $("[data-mobile-categories-panel]");
+    if (panel) panel.hidden = true;
+    document.documentElement.classList.remove("mobile-menu-open");
+    if (mobileCategoryTrigger) {
+      mobileCategoryTrigger.setAttribute("aria-expanded", "false");
+      if (restoreFocus) mobileCategoryTrigger.focus({ preventScroll: true });
+    }
+    mobileCategoryTrigger = null;
+  }
+
+  function ensureMobileCategoriesPanel() {
+    if ($("[data-mobile-categories-panel]")) return;
+    const panel = document.createElement("aside");
+    panel.id = "mobile-shop-categories";
+    panel.className = "mobile-categories-panel";
+    panel.setAttribute("data-mobile-categories-panel", "");
+    panel.setAttribute("aria-label", mobileText.menu);
+    panel.hidden = true;
+    const links = mobileShopSections.map(({label, href, links}) => {
+      if (!links) return mobileShopLink(label, href);
+      return '<details class="mobile-category-group" name="mobile-departments"><summary>' +
+        escapeMarkup(label) + '</summary><div class="mobile-category-group-links">' +
+        links.map(([name, path]) => mobileShopLink(name, path)).join("") + "</div></details>";
+    }).join("");
+    panel.innerHTML =
+      '<div class="mobile-categories-backdrop" data-mobile-categories-close></div>' +
+      '<section class="mobile-categories-sheet" role="dialog" aria-modal="true" aria-label="' + mobileText.menu + '">' +
+      '<div class="mobile-categories-heading"><strong>' + mobileText.menu + '</strong>' +
+      '<button type="button" data-mobile-categories-close aria-label="' + mobileText.close + '">×</button></div>' +
+      '<a class="mobile-categories-home" href="' + (spanishStore ? "/es" : "/") + '">' + mobileText.home + '</a>' +
+      '<nav class="mobile-categories-links">' + links + '</nav></section>';
+    document.body.appendChild(panel);
+
+    panel.addEventListener("click", (event) => {
+      if (event.target.closest("[data-mobile-categories-close]")) closeMobileCategories(true);
+      else if (event.target.closest(".mobile-categories-links a, .mobile-categories-home")) closeMobileCategories();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !panel.hidden) closeMobileCategories(true);
+    });
+  }
+
+  function showMobileCategories(trigger) {
+    ensureMobileCategoriesPanel();
+    const panel = $("[data-mobile-categories-panel]");
+    if (mobileCategoryTrigger && mobileCategoryTrigger !== trigger) closeMobileCategories();
+    mobileCategoryTrigger = trigger;
+    panel.hidden = false;
+    document.documentElement.classList.add("mobile-menu-open");
+    trigger.setAttribute("aria-expanded", "true");
+    const sheet = $(".mobile-categories-sheet", panel);
+    sheet.scrollTop = 0;
+    panel.querySelectorAll("details[open]").forEach((group) => { group.open = false; });
+    $("button[data-mobile-categories-close]", panel).focus({ preventScroll: true });
+  }
+
+  function prepareMobileShopNavigation() {
+    ensureMobileShopBar();
+    document.querySelectorAll('[data-mobile-categories], .mobile-bottom-nav a[href="#department-nav"]').forEach((link) => {
+      link.setAttribute("data-mobile-categories", "");
+      link.setAttribute("href", "/catalog");
+      link.setAttribute("aria-haspopup", "dialog");
+      link.setAttribute("aria-controls", "mobile-shop-categories");
+      link.setAttribute("aria-expanded", "false");
+    });
+    window.addEventListener("pageshow", () => closeMobileCategories());
+    mobileViewport.addEventListener?.("change", () => closeMobileCategories());
+  }
+
   function normalizeLegacyCatalogLinks() {
-    const catalogHref = pagePathPrefix() + "pages/catalog.html";
+    const catalogHref = "/catalog";
     document.querySelectorAll('a[href="../#"], a[href="./#"]').forEach((link) => {
       if (link.textContent.trim().toLowerCase() === "athletonic catalog") {
         link.setAttribute("href", catalogHref);
@@ -103,7 +991,53 @@
   }
 
   ensureMobileBottomNav();
+  prepareMobileShopNavigation();
+  ensureMobileCategoriesPanel();
   normalizeLegacyCatalogLinks();
+
+  function ensureCartDrawerShell() {
+    if ($("[data-cart-drawer]") && $("[data-drawer-overlay]")) return;
+
+    const overlay = document.createElement("div");
+    overlay.className = "drawer-overlay";
+    overlay.dataset.drawerOverlay = "";
+    overlay.hidden = true;
+
+    const drawer = document.createElement("aside");
+    drawer.className = "cart-drawer";
+    drawer.id = "cart-drawer";
+    drawer.dataset.cartDrawer = "";
+    drawer.hidden = true;
+    drawer.setAttribute("role", "dialog");
+    drawer.setAttribute("aria-modal", "true");
+    drawer.setAttribute("aria-hidden", "true");
+    drawer.setAttribute("aria-labelledby", "cart-title");
+    drawer.innerHTML =
+      '<div class="drawer-header"><h2 id="cart-title">Your cart</h2>' +
+      '<button class="drawer-close" type="button" data-cart-close aria-label="Close cart">&times;</button></div>' +
+      '<div class="cart-items" data-cart-items></div>' +
+      '<form class="checkout-form" data-checkout-form>' +
+      '<label for="checkout-email">Email</label>' +
+      '<input id="checkout-email" name="email" type="email" autocomplete="email" required>' +
+      '<p data-checkout-status aria-live="polite"></p>' +
+      '<div class="cart-total"><span>Subtotal</span><strong data-cart-subtotal>—</strong></div>' +
+      '<button type="submit" data-checkout-submit>Buy Now</button></form>';
+
+    document.body.append(overlay, drawer);
+  }
+
+  ensureCartDrawerShell();
+
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) {
+      cart = loadCart();
+      checkoutBusy = false;
+      hydrateEmailFields();
+      applyCheckoutLabels();
+      renderCart();
+      queueCartValidation({ force: true });
+    }
+  });
 
   const searchForm = $("[data-catalog-search]");
   const searchStatus = $(".search-status");
@@ -118,6 +1052,96 @@
   const checkoutEmail = $("#checkout-email");
   const checkoutStatus = $("[data-checkout-status]");
   const checkoutSubmit = $("[data-checkout-submit]");
+  if (checkoutForm && !checkoutForm.querySelector('[name="shipping_country"]')) {
+    const countryLabel = document.createElement("label");
+    countryLabel.htmlFor = "checkout-shipping-country";
+    countryLabel.textContent = "Shipping country";
+    countryLabel.hidden = false;
+    const countrySelect = document.createElement("select");
+    countrySelect.id = "checkout-shipping-country";
+    countrySelect.name = "shipping_country";
+    countrySelect.required = true;
+    countrySelect.hidden = false;
+    const countries = [
+      ["AR", "Argentina"], ["AU", "Australia"], ["AT", "Austria"], ["BE", "Belgium"],
+      ["BO", "Bolivia"], ["BR", "Brazil"], ["CA", "Canada"], ["CL", "Chile"],
+      ["CO", "Colombia"], ["CR", "Costa Rica"], ["CZ", "Czechia"], ["DK", "Denmark"],
+      ["DO", "Dominican Republic"], ["EC", "Ecuador"], ["SV", "El Salvador"], ["FI", "Finland"],
+      ["FR", "France"], ["DE", "Germany"], ["GR", "Greece"], ["GT", "Guatemala"],
+      ["HN", "Honduras"], ["HK", "Hong Kong"], ["HU", "Hungary"], ["IE", "Ireland"],
+      ["IL", "Israel"], ["IT", "Italy"], ["JP", "Japan"], ["LU", "Luxembourg"],
+      ["MY", "Malaysia"], ["MX", "Mexico"], ["NL", "Netherlands"], ["NZ", "New Zealand"],
+      ["NI", "Nicaragua"], ["NO", "Norway"], ["PA", "Panama"], ["PY", "Paraguay"],
+      ["PE", "Peru"], ["PH", "Philippines"], ["PL", "Poland"], ["PT", "Portugal"],
+      ["PR", "Puerto Rico"], ["RO", "Romania"], ["SG", "Singapore"], ["SK", "Slovakia"],
+      ["SI", "Slovenia"], ["ES", "Spain"], ["SE", "Sweden"], ["CH", "Switzerland"],
+      ["TH", "Thailand"], ["GB", "United Kingdom"], ["US", "United States"],
+      ["UY", "Uruguay"], ["VE", "Venezuela"],
+    ];
+    countrySelect.innerHTML = '<option value="" selected>Choose a country</option>' +
+      countries.map(([code, name]) => '<option value="' + code + '">' + name + '</option>').join("");
+    const savedCountry = storageGet('athletonic-shipping-country') || 'US';
+    countrySelect.value = countries.some(([code]) => code === savedCountry) ? savedCountry : 'US';
+    const fields = [
+      ["Shipping address", "shipping_address_line1", "address-line1", true],
+      ["Apartment, suite, etc. (optional)", "shipping_address_line2", "address-line2", false],
+      ["City", "shipping_city", "address-level2", true],
+      ["State / province (optional)", "shipping_state", "address-level1", false],
+      ["Postal code", "shipping_postal_code", "postal-code", true],
+    ];
+    const inserted = [];
+    fields.forEach(([labelText, name, autocomplete, required]) => {
+      const label = document.createElement("label");
+      const input = document.createElement("input");
+      const id = "checkout-" + name.replaceAll("_", "-");
+      label.htmlFor = id;
+      label.textContent = labelText;
+      label.hidden = true;
+      input.id = id;
+      input.name = name;
+      input.autocomplete = autocomplete;
+      input.required = false;
+      input.hidden = true;
+      inserted.push(label, input);
+    });
+    const refNode = (checkoutStatus && checkoutForm.contains(checkoutStatus))
+      ? checkoutStatus
+      : (checkoutSubmit && checkoutForm.contains(checkoutSubmit) ? checkoutSubmit : null);
+    checkoutForm.insertBefore(countryLabel, refNode);
+    checkoutForm.insertBefore(countrySelect, refNode);
+    inserted.forEach((field) => checkoutForm.insertBefore(field, refNode));
+  }
+  const checkoutShippingCountryLabel = checkoutForm && checkoutForm.querySelector('label[for="checkout-shipping-country"]');
+  const checkoutShippingCountry = checkoutForm && checkoutForm.querySelector('[name="shipping_country"]');
+  let checkoutProvider = "stripe";
+  let checkoutShippingPolicy = { flat_amount_cents: 1500, free_shipping_min_cents: 9900, free_shipping_countries: ['US'] };
+  if (checkoutShippingCountry) checkoutShippingCountry.addEventListener('change', () => {
+    storageSet('athletonic-shipping-country', checkoutShippingCountry.value);
+    queueCartValidation({ force: true });
+  });
+  const checkoutProviderConfigPromise = fetch("/api/checkout/config")
+    .then((response) => response.ok ? response.json() : {})
+    .then((config) => {
+      if (config.shipping) checkoutShippingPolicy = config.shipping;
+      if (config.provider === "checkout_com") {
+        checkoutProvider = "checkout_com";
+        if (checkoutShippingCountryLabel) checkoutShippingCountryLabel.hidden = false;
+        if (checkoutShippingCountry) {
+          checkoutShippingCountry.hidden = false;
+          checkoutShippingCountry.required = true;
+        }
+        checkoutForm.querySelectorAll('[name^="shipping_"]').forEach((field) => {
+          field.hidden = false;
+          const label = checkoutForm.querySelector('label[for="' + field.id + '"]');
+          if (label) label.hidden = false;
+          field.required = ["shipping_country", "shipping_address_line1", "shipping_city", "shipping_postal_code"].includes(field.name);
+        });
+      }
+      applyCheckoutLabels();
+      renderCart();
+      return checkoutProvider;
+    })
+    .catch(() => checkoutProvider);
   const accountForm = $("[data-account-form]");
   const accountEmail = $("#guest-email");
   const accountStatus = $("[data-account-status]");
@@ -126,11 +1150,11 @@
   const accountOpenButtons = $$("[data-account-open]");
 
   let cart = loadCart();
-  // Persist normalized legacy arrays immediately as the v2 identity-only shape.
+  // Persist normalized legacy arrays with a display price while server validation loads.
   saveCart();
   let cartValidation = {
-    status: cart.length ? "valid" : "empty",
-    valid: cart.length > 0,
+    status: cart.length ? "loading" : "empty",
+    valid: false,
     signature: "",
     code: cart.length ? "" : "empty_cart",
     message: cart.length ? "" : "Add at least one product before checkout.",
@@ -142,6 +1166,7 @@
     error: "",
   };
   let checkoutBusy = false;
+  let checkoutReturnNotice = "";
   let lastDrawerTrigger = null;
 
   function storageGet(key, fallback) {
@@ -168,6 +1193,16 @@
     } catch {
       return false;
     }
+  }
+
+  function escapeMarkup(value) {
+    return String(value || "").replace(/[&<>'"]/g, (character) => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      "'": "&#39;",
+      '"': "&quot;",
+    })[character]);
   }
 
   function parseDatasetJson(value, fallback) {
@@ -289,7 +1324,11 @@
 
   function variantRecordCompareAtCents(variant, fallbackProduct) {
     const cents = Number(
-      (variant && (variant.compare_at_price_cents || variant.compareAtPriceCents)) ||
+      (variant && (
+        variant.compare_at_price_cents ||
+        variant.compareAtPriceCents ||
+        variant.regular_price_cents
+      )) ||
       (fallbackProduct && fallbackProduct.compare_at_price_cents) ||
       0
     );
@@ -417,6 +1456,13 @@
         ? rawId.slice(rawId.indexOf("::") + 2)
         : display.variant;
     const variantId = String(item.variantId || item.variant_id || "").trim();
+    const kitId = /^kl_[a-z0-9_-]{6,64}$/i.test(String(item.kitId || item.kit_id || ""))
+      ? String(item.kitId || item.kit_id)
+      : "";
+    const promoCampaign =
+      String(item.promoCampaign || item.promo_campaign || "").trim().toLowerCase() === "blackfridaygear"
+        ? "blackfridaygear"
+        : "";
     const selectedOptions = normalizeSelectedOptions(item.selectedOptions || item.selected_options);
     const variant = selectedOptionsLabel(selectedOptions) || String(storedVariant || "").trim();
     const quantity =
@@ -425,15 +1471,19 @@
 
     const price = Number(display.price);
     const currency = String(display.currency || item.currency || "USD").toUpperCase();
-    const id = variantId
+    const baseId = variantId
       ? productId + "::" + variantId
       : variant
         ? productId + "::" + variant
         : productId;
+    const withKitId = kitId ? baseId + "::kit:" + kitId : baseId;
+    const id = promoCampaign ? withKitId + "::promo:" + promoCampaign : withKitId;
     return {
       id,
       productId,
       variantId,
+      kitId,
+      promoCampaign,
       sku: String(display.sku || ""),
       brand: String(display.brand || ""),
       name: String(display.name || ""),
@@ -472,6 +1522,8 @@
       return {
         productId: normalizeProductId(item.productId || item.id || ""),
         variantId: String(item.variantId || "").trim(),
+        kitId: item.kitId || "",
+        promoCampaign: item.promoCampaign || "",
         selectedOptions: normalizeSelectedOptions(item.selectedOptions),
         quantity: item.quantity,
         display: {
@@ -481,6 +1533,7 @@
           image: item.image || "",
           variant: item.variant || "",
           currency: item.currency || "USD",
+          price: Number(item.price || 0),
         },
       };
     });
@@ -517,14 +1570,17 @@
     return cart.map((item) => ({
       productId: normalizeProductId(item.productId || item.id || ""),
       variant_id: String(item.variantId || "").trim(),
+      kit_id: String(item.kitId || ""),
+      promo_campaign: String(item.promoCampaign || ""),
       selected_options: item.selectedOptions || {},
+      variant: String(item.variant || "").trim(),
       quantity: item.quantity,
     }));
   }
 
   function snapshotSignature(snapshot) {
     try {
-      return JSON.stringify(snapshot);
+      return JSON.stringify({ cart: snapshot, shipping_country: checkoutShippingCountry?.value || 'US' });
     } catch {
       return "";
     }
@@ -542,6 +1598,7 @@
       code: (payload && payload.code) || "",
       message: (payload && payload.message) || "",
       subtotalCents: Number(payload && payload.subtotal_cents) || 0,
+      shippingCents: payload && payload.shipping_cents != null ? Number(payload.shipping_cents) : null,
       currency: String((payload && payload.currency) || "USD").toUpperCase(),
       items: Array.isArray(payload && payload.items) ? payload.items : [],
       lineItems: Array.isArray(payload && payload.line_items) ? payload.line_items : [],
@@ -593,6 +1650,50 @@
     if (changed) saveCart();
   }
 
+  function localCatalogValidationLines(snapshot, products) {
+    var byId = liveProductMap(products);
+    return snapshot.map(function (entry, index) {
+      var product = byId.get(normalizeProductId(entry.productId));
+      var variant = product && (
+        findVariantRecord(product, entry.variant_id) ||
+        findVariantBySelectedValues(
+          product,
+          Object.keys(entry.selected_options || {}).map(function (name) {
+            return entry.selected_options[name];
+          })
+        ) ||
+        variantRecords(product).find(function (candidate) {
+          return (
+            normalizeVariantKey(candidate && candidate.title) ===
+            normalizeVariantKey(entry.variant)
+          );
+        }) ||
+        (variantRecords(product).length === 1 ? defaultVariantRecord(product) : null) ||
+        defaultVariantRecord(product)
+      );
+      var valid = Boolean(product && variant && variant.available !== false);
+      var priceCents = valid ? variantRecordPriceCents(variant, product) : 0;
+      var quantity = Math.max(1, Number(entry.quantity || 1));
+      return {
+        input_index: index,
+        product_id: product ? String(product.id || "") : normalizeProductId(entry.productId),
+        variant_id: valid ? String(variant.variant_id || "") : String(entry.variant_id || ""),
+        variant: valid ? String(variant.title || "") : "",
+        selected_options: valid ? normalizeVariantSelectedOptions(variant) : {},
+        quantity: quantity,
+        valid: valid,
+        code: valid ? null : "variant_required",
+        message: valid ? null : "Choose the required product options before checkout.",
+        brand: product ? String(product.brand || "") : "",
+        name: product ? String(product.name || "") : "",
+        image_url: valid ? (variantImageUrl(variant) || String(product.image || "")) : "",
+        currency: String((variant && variant.currency) || (product && product.currency) || "USD"),
+        unit_amount_cents: priceCents,
+        line_total_cents: priceCents * quantity,
+      };
+    });
+  }
+
   function queueCartValidation(options) {
     const force = Boolean(options && options.force);
     const snapshot = buildCartValidationSnapshot();
@@ -626,6 +1727,11 @@
       signature,
       code: "",
       message: "Checking live catalog prices...",
+      subtotalCents: Math.round(cartTotal() * 100),
+      currency: cart[0] ? cart[0].currency || "USD" : "USD",
+      items: [],
+      lineItems: [],
+      invalidItems: [],
       error: "",
     });
     renderCart();
@@ -635,7 +1741,7 @@
       headers: {
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ cart: snapshot }),
+      body: JSON.stringify({ cart: snapshot, shipping_country: checkoutShippingCountry?.value || 'US' }),
     })
       .then(function (response) {
         return response.text().then(function (raw) {
@@ -654,22 +1760,36 @@
         });
       })
       .then(function (payload) {
+        if (signature !== snapshotSignature(buildCartValidationSnapshot())) return cartValidation;
         applyCartValidationPayload(payload, signature);
         applyValidatedCatalogLines();
+        // The response may normalize variant labels and IDs. That canonical
+        // snapshot is already validated and should be reused on checkout.
+        cartValidation.signature = snapshotSignature(buildCartValidationSnapshot());
         renderCart();
         return cartValidation;
       })
       .catch(function (error) {
-        setCartValidationState({
-          status: "error",
-          valid: false,
-          signature,
-          code: "cart_validation_failed",
-          message: error.message || "Could not verify cart pricing.",
-          error: error.message || "Could not verify cart pricing.",
+        if (signature !== snapshotSignature(buildCartValidationSnapshot())) return cartValidation;
+        return fetchLiveCatalogProducts(snapshot.map(function (entry) { return entry.productId; })).then(function (products) {
+          if (signature !== snapshotSignature(buildCartValidationSnapshot())) return cartValidation;
+          var lineItems = localCatalogValidationLines(snapshot, products);
+          setCartValidationState({
+            status: "error",
+            valid: false,
+            signature,
+            code: "cart_validation_failed",
+            message: error.message || "Could not verify cart pricing.",
+            subtotalCents: lineItems.reduce(function (sum, line) { return sum + Number(line.line_total_cents || 0); }, 0),
+            currency: String(lineItems[0] && lineItems[0].currency || "USD"),
+            lineItems: lineItems,
+            invalidItems: lineItems.filter(function (line) { return line.valid === false; }),
+            error: error.message || "Could not verify cart pricing.",
+          });
+          applyValidatedCatalogLines();
+          renderCart();
+          return cartValidation;
         });
-        renderCart();
-        return cartValidation;
       });
   }
 
@@ -697,11 +1817,34 @@
             if (!response.ok) throw new Error("Failed to load live catalog products");
             return response.json();
           })
-          .then((payload) => (Array.isArray(payload && payload.products) ? payload.products : []))
+          .then((payload) => {
+            if (payload && payload.campaign && window.AthletonicBFCM) {
+              window.AthletonicBFCM.writeSync(payload.campaign);
+            }
+            const list = Array.isArray(payload && payload.products) ? payload.products : [];
+            return window.AthletonicBFCM ? window.AthletonicBFCM.applyToList(list) : list;
+          })
       )
     )
       .then((results) => results.flat())
-      .catch(() => []);
+      .catch(() =>
+        Promise.all(["/data/final/catalog.published.json", "/assets/boxing-shoes/commerce.json"].map((url) => fetch(url)
+          .then((response) => {
+            if (!response.ok) throw new Error("Failed to load published catalog fallback");
+            return response.json();
+          }).catch((error) => {
+            if (url === "/assets/boxing-shoes/commerce.json") return { products: [] };
+            throw error;
+          })))
+          .then((payloads) => {
+            const wanted = new Set(ids);
+            const matched = payloads.flatMap((payload) => Array.isArray(payload && payload.products) ? payload.products : []).filter(
+              (product) => wanted.has(normalizeProductId(product && product.id))
+            );
+            return window.AthletonicBFCM ? window.AthletonicBFCM.applyToList(matched) : matched;
+          })
+          .catch(() => [])
+      );
     liveCatalogProductsPromise.cacheKey = cacheKey;
     return liveCatalogProductsPromise;
   }
@@ -724,13 +1867,15 @@
 
   function applyLiveCardProduct(card, product) {
     if (!card || !product) return;
+    // Model cards refresh every underlying product while retaining the chosen variant.
+    if (card.hasAttribute("data-glove-model") || card.hasAttribute("data-original-glove-options")) return;
 
     const directVariant = directCartVariantData(product);
     const titleLink = $(".product-card-link", card);
     const imageLink = $(".product-image", card);
     const imageEl = imageLink ? $("img", imageLink) : null;
     const priceLine = $(".product-price-line", card);
-    const addBtn = $("[data-add-to-cart]", card);
+    let addBtn = $(".add-cart-button", card);
     const href = primaryProductHref(product);
     const title = String(product.name || "").trim();
     const currency = (directVariant && directVariant.currency) || product.currency || "USD";
@@ -741,6 +1886,7 @@
       ? Math.round(Number((directVariant.compareAtPrice || 0) * 100))
       : Math.round(Number(product.compare_at_price_cents || 0));
     const cardImage = (directVariant && directVariant.image) || product.image || "";
+    const shoeNeedsPrice = product.section_id === "boxing-shoes" && (!priceCents || product.purchasable === false);
 
     if (titleLink) {
       titleLink.textContent = title;
@@ -753,12 +1899,46 @@
     }
     if (priceLine) {
       priceLine.innerHTML =
-        "<strong>" + esc(formatMoneyFromCents(priceCents, currency)) + "</strong>" +
+        "<strong>" + (shoeNeedsPrice ? "Ask for price" : esc(formatMoneyFromCents(priceCents, currency))) + "</strong>" +
         (compareCents > priceCents
           ? "<span>" + esc(formatMoneyFromCents(compareCents, currency)) + "</span>"
           : "");
     }
-    if (addBtn) {
+    const requiresSelection =
+      Boolean(product.requires_variant_selection || product.variant_offer) ||
+      variantRecords(product).length > 1;
+    if (addBtn && shoeNeedsPrice) {
+      const requestPrice = document.createElement("a");
+      requestPrice.className = "add-cart-button product-options-button";
+      requestPrice.href = "/contact?" + new URLSearchParams({ topic: "boxing-shoes", product: title }).toString();
+      requestPrice.textContent = "Ask for price";
+      addBtn.replaceWith(requestPrice);
+      return;
+    }
+    if (addBtn && requiresSelection) {
+      if (addBtn.tagName !== "BUTTON") {
+        const replacement = document.createElement("button");
+        replacement.className = "add-cart-button";
+        replacement.type = "button";
+        addBtn.replaceWith(replacement);
+        addBtn = replacement;
+      }
+      addBtn.removeAttribute("data-add-to-cart");
+      addBtn.setAttribute("data-quick-add", "");
+      addBtn.dataset.productId = String(product.id || "");
+      addBtn.dataset.productHref = href;
+      addBtn.textContent = "Add to cart";
+      addBtn.setAttribute("aria-label", "Choose options and add " + title + " to cart");
+    } else if (addBtn) {
+      if (addBtn.tagName !== "BUTTON") {
+        const replacement = document.createElement("button");
+        replacement.className = "add-cart-button";
+        replacement.type = "button";
+        addBtn.replaceWith(replacement);
+        addBtn = replacement;
+      }
+      addBtn.removeAttribute("data-quick-add");
+      addBtn.setAttribute("data-add-to-cart", "");
       addBtn.dataset.cartId = String(product.id || "");
       addBtn.dataset.cartProductId = String(product.id || "");
       addBtn.dataset.cartVariantId =
@@ -773,12 +1953,14 @@
         (directVariant && directVariant.selectedOptions) || {}
       );
       addBtn.dataset.cartVariant = (directVariant && directVariant.variant) || "";
+      addBtn.textContent = "Add to cart";
       addBtn.setAttribute("aria-label", "Add " + title + " to cart");
     }
   }
 
   function refreshVisibleCatalogCards() {
-    const cards = $$(".product-card[data-product-id]:not([hidden])");
+    if (document.body?.classList.contains("venum-store-page")) return;
+    const cards = $$(".product-card[data-product-id]:not([hidden]):not([data-glove-model]):not([data-original-glove-options])");
     const ids = cards
       .map((card) => normalizeProductId(card.getAttribute("data-product-id")))
       .filter(Boolean);
@@ -793,110 +1975,521 @@
     });
   }
 
-  function applyLivePdpProduct(product) {
-    if (!product) return;
+  let quickAddDialog = null;
+  let quickAddProduct = null;
+  let quickAddVariant = null;
+  let quickAddTrigger = null;
 
+  function ensureQuickAddDialog() {
+    if (quickAddDialog) return quickAddDialog;
+    quickAddDialog = document.createElement("dialog");
+    quickAddDialog.className = "quick-add-dialog";
+    quickAddDialog.setAttribute("aria-labelledby", "quick-add-title");
+    quickAddDialog.innerHTML =
+      '<div class="quick-add-shell">' +
+        '<button class="quick-add-close" type="button" data-quick-add-close aria-label="Close option selector">&times;</button>' +
+        '<div class="quick-add-product">' +
+          '<img data-quick-add-image src="" alt="" />' +
+          '<div><p data-quick-add-brand></p><h2 id="quick-add-title" data-quick-add-title></h2>' +
+          '<div class="quick-add-price" data-quick-add-price></div></div>' +
+        '</div>' +
+        '<form data-quick-add-form>' +
+          '<div class="quick-add-options" data-quick-add-options></div>' +
+          '<p class="quick-add-status" data-quick-add-status aria-live="polite"></p>' +
+          '<button class="quick-add-submit" type="submit" data-quick-add-submit disabled>Select options</button>' +
+        '</form>' +
+      '</div>';
+    document.body.appendChild(quickAddDialog);
+
+    quickAddDialog.addEventListener("click", (event) => {
+      if (
+        event.target === quickAddDialog ||
+        event.target.closest("[data-quick-add-close]")
+      ) {
+        quickAddDialog.close();
+      }
+    });
+    quickAddDialog.addEventListener("close", () => {
+      if (quickAddTrigger && quickAddTrigger.isConnected) quickAddTrigger.focus();
+      quickAddProduct = null;
+      quickAddVariant = null;
+      quickAddTrigger = null;
+    });
+    $("[data-quick-add-form]", quickAddDialog).addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (!quickAddProduct || !quickAddVariant) return;
+      const selectedOptions = normalizeVariantSelectedOptions(quickAddVariant);
+      const priceCents = variantRecordPriceCents(quickAddVariant, quickAddProduct);
+      const button = document.createElement("button");
+      button.dataset.cartId = String(quickAddProduct.id || "");
+      button.dataset.cartProductId = String(quickAddProduct.id || "");
+      button.dataset.cartVariantId = String(quickAddVariant.variant_id || "");
+      button.dataset.cartSku = String(quickAddVariant.sku || "");
+      button.dataset.cartBrand = String(quickAddProduct.brand || "");
+      button.dataset.cartName = String(quickAddProduct.name || "");
+      button.dataset.cartPrice = (priceCents / 100).toFixed(2);
+      button.dataset.cartPriceCents = String(priceCents);
+      button.dataset.cartCurrency = String(
+        quickAddVariant.currency || quickAddProduct.currency || "USD"
+      );
+      button.dataset.cartImage = String(
+        variantImageUrl(quickAddVariant) || quickAddProduct.image || ""
+      );
+      button.dataset.cartSelectedOptions = JSON.stringify(selectedOptions);
+      button.dataset.cartVariant = selectedOptionsLabel(selectedOptions);
+      quickAddDialog.close();
+      addToCartFromButton(button);
+    });
+    return quickAddDialog;
+  }
+
+  function isKidsBoxingShoe(product) {
+    return product.section_id === "boxing-shoes" && variantRecords(product).some((variant) =>
+      /^(US|UK) Kids /.test(normalizeVariantSelectedOptions(variant).Size || "")
+    );
+  }
+
+  function compareBoxingShoeSizes(a, b) {
+    if (/^(US|UK) Kids /.test(a) && /^(US|UK) Kids /.test(b)) {
+      const rank = (size) => {
+        const match = size.match(/([\d.]+)([CY]?)$/);
+        return match ? Number(match[1]) + (match[2] === "Y" ? 14 : 0) : 0;
+      };
+      return rank(a) - rank(b);
+    }
+    return a.localeCompare(b, undefined, { numeric: true });
+  }
+
+  function quickAddOptionGroups(product) {
+    const groups = new Map();
+    const kidsBoxingShoe = isKidsBoxingShoe(product);
+    variantRecords(product).forEach((variant) => {
+      if (kidsBoxingShoe && variant.available === false) return;
+      const selected = normalizeVariantSelectedOptions(variant);
+      Object.keys(selected).forEach((name) => {
+        if (!groups.has(name)) groups.set(name, []);
+        if (!groups.get(name).includes(selected[name])) groups.get(name).push(selected[name]);
+      });
+    });
+    if (product.section_id === "boxing-shoes" && groups.has("Size")) {
+      groups.get("Size").sort(compareBoxingShoeSizes);
+    }
+    return groups;
+  }
+
+  function renderQuickAddSelection() {
+    if (!quickAddDialog || !quickAddProduct) return;
+    const selects = $$("[data-quick-add-option]", quickAddDialog);
+    if (isKidsBoxingShoe(quickAddProduct)) {
+      const colorSelect = selects.find((select) => select.dataset.optionName === "Color");
+      const sizeSelect = selects.find((select) => select.dataset.optionName === "Size");
+      if (colorSelect && sizeSelect) {
+        const previous = sizeSelect.value;
+        const sizes = Array.from(new Set(variantRecords(quickAddProduct)
+          .filter((variant) => variant.available !== false && normalizeVariantSelectedOptions(variant).Color === colorSelect.value)
+          .map((variant) => normalizeVariantSelectedOptions(variant).Size))).sort(compareBoxingShoeSizes);
+        sizeSelect.innerHTML = '<option value="">Select Size…</option>' + sizes.map((size) =>
+          '<option value="' + esc(size) + '">' + esc(size) + '</option>'
+        ).join("");
+        sizeSelect.disabled = !colorSelect.value;
+        sizeSelect.value = sizes.includes(previous) ? previous : "";
+      }
+    }
+    const chosen = {};
+    selects.forEach((select) => {
+      if (select.value) chosen[select.dataset.optionName] = select.value;
+    });
+    const complete = selects.length > 0 && selects.every((select) => select.value);
+    quickAddVariant = complete
+      ? variantRecords(quickAddProduct).find((variant) => {
+          const selected = normalizeVariantSelectedOptions(variant);
+          return (
+            variant.available !== false &&
+            Object.keys(chosen).every((name) => selected[name] === chosen[name])
+          );
+        }) || null
+      : null;
+    const submit = $("[data-quick-add-submit]", quickAddDialog);
+    const status = $("[data-quick-add-status]", quickAddDialog);
+    submit.disabled = !quickAddVariant;
+    submit.textContent = quickAddVariant ? "Add to cart" : "Select options";
+    status.textContent = complete && !quickAddVariant
+      ? "That combination is currently unavailable."
+      : isKidsBoxingShoe(quickAddProduct)
+        ? (variantRecords(quickAddProduct).some((variant) => /^UK Kids /.test(normalizeVariantSelectedOptions(variant).Size || ""))
+          ? "UK junior sizes. Select the UK size marked on the shoe."
+          : "US children’s sizes: C = little kids, Y = youth. Children’s 13.5C is smaller than youth 1Y.")
+        : "";
+    if (quickAddVariant) {
+      const priceCents = variantRecordPriceCents(quickAddVariant, quickAddProduct);
+      const compareCents = variantRecordCompareAtCents(quickAddVariant, quickAddProduct);
+      $("[data-quick-add-price]", quickAddDialog).innerHTML =
+        "<strong>" +
+        esc(formatMoneyFromCents(
+          priceCents,
+          quickAddVariant.currency || quickAddProduct.currency || "USD"
+        )) +
+        "</strong>" +
+        (compareCents > priceCents
+          ? "<s>" +
+            esc(formatMoneyFromCents(
+              compareCents,
+              quickAddVariant.currency || quickAddProduct.currency || "USD"
+            )) +
+            "</s>"
+          : "");
+    }
+  }
+
+  function productFromPdp(href, fallbackId) {
+    if (!href) return Promise.resolve(null);
+    return fetch(href)
+      .then((response) => {
+        if (!response.ok) throw new Error("Product page unavailable");
+        return response.text();
+      })
+      .then((html) => {
+        const documentCopy = new DOMParser().parseFromString(html, "text/html");
+        const button = documentCopy.querySelector("[data-pdp-add-button]");
+        const title = documentCopy.querySelector("[data-pdp-title]");
+        const image = documentCopy.querySelector("#pdp-main-image");
+    const match = html.match(/\bvar\s+variantPricing\s*=\s*(\[[\s\S]*?\]);/);
+        const variants = match ? JSON.parse(match[1]) : [];
+        if (!button || !title || !variants.length) return null;
+        const rawPdpProduct = {
+          id: button.dataset.cartId || fallbackId,
+          brand: button.dataset.cartBrand || "",
+          name: title.textContent.trim(),
+          image: (image && image.src) || button.dataset.cartImage || "",
+          currency: button.dataset.cartCurrency || "USD",
+          price_cents: Math.round(Number(button.dataset.cartPrice || 0) * 100),
+          variants,
+          requires_variant_selection: true,
+          url: href,
+        };
+        return window.AthletonicBFCM ? window.AthletonicBFCM.applyToProduct(rawPdpProduct) : rawPdpProduct;
+      })
+      .catch(() => null);
+  }
+
+  function openQuickAdd(productId, href, trigger) {
+    const dialog = ensureQuickAddDialog();
+    quickAddTrigger = trigger || null;
+    quickAddProduct = null;
+    quickAddVariant = null;
+    $("[data-quick-add-title]", dialog).textContent = "Loading product…";
+    $("[data-quick-add-brand]", dialog).textContent = "";
+    $("[data-quick-add-price]", dialog).textContent = "";
+    $("[data-quick-add-options]", dialog).innerHTML = "";
+    $("[data-quick-add-status]", dialog).textContent = "";
+    const submit = $("[data-quick-add-submit]", dialog);
+    submit.disabled = true;
+    submit.textContent = "Loading…";
+    if (!dialog.open) dialog.showModal();
+
+    let inlineProduct = null;
+    try {
+      inlineProduct = trigger && trigger.dataset.quickAddProduct
+        ? JSON.parse(trigger.dataset.quickAddProduct)
+        : null;
+    } catch (_) {
+      inlineProduct = null;
+    }
+
+    fetchLiveCatalogProducts([productId])
+      .then((products) => {
+        const product =
+          products.find(
+            (entry) => normalizeProductId(entry && entry.id) === normalizeProductId(productId)
+          ) || null;
+        return product || inlineProduct || productFromPdp(href, productId);
+      })
+      .then((product) => {
+        if (!product) {
+          dialog.close();
+          if (href) window.location.href = href;
+          return;
+        }
+        quickAddProduct = product;
+        const groups = quickAddOptionGroups(product);
+        const image = $("[data-quick-add-image]", dialog);
+        image.src = product.image || "";
+        image.alt = product.name || "";
+        $("[data-quick-add-title]", dialog).textContent = product.name || "Choose options";
+        $("[data-quick-add-brand]", dialog).textContent = product.brand || "";
+        const options = $("[data-quick-add-options]", dialog);
+        options.innerHTML = Array.from(groups.entries())
+          .map(([name, values]) =>
+            '<label><span>' + esc(name) + '</span><select data-quick-add-option data-option-name="' +
+            esc(name) + '"><option value="">Select ' + esc(name) + "…</option>" +
+            values.map((value) => '<option value="' + esc(value) + '">' + esc(value) + "</option>").join("") +
+            "</select></label>"
+          )
+          .join("");
+        $$("[data-quick-add-option]", dialog).forEach((select) => {
+          select.addEventListener("change", renderQuickAddSelection);
+        });
+        renderQuickAddSelection();
+      });
+  }
+
+  /* Imported empty PDPs and stock-corrected PDPs use the live catalog so their
+     buttons cannot retain obsolete retailer availability from inline data. */
+  function initEmptyInlinePdpController() {
     const addBtn = document.querySelector("[data-pdp-add-button]");
     const titleEl = document.querySelector("[data-pdp-title]");
     const priceEl = document.querySelector("[data-pdp-price]");
+    const priceRow = document.querySelector("[data-pdp-price-row]");
+    const selects = Array.from(document.querySelectorAll("[data-pdp-variant]"));
+    if (!addBtn || !titleEl || !priceEl || !priceRow || !selects.length) return;
+
+    const hasEmptyInlinePayload = Array.from(document.scripts).some((script) =>
+      /\bvar\s+variantPricing\s*=\s*\[\s*\]\s*;/.test(script.textContent || "")
+    );
+    const productId = normalizeProductId(addBtn.dataset.cartProductId || addBtn.dataset.cartId);
+    const isOfficialFightProduct = /^official-(twins|fairtex|topking|boon|primo|windy|venum|raja)/i.test(productId);
+    const bfcmActive = Boolean(window.AthletonicBFCM && window.AthletonicBFCM.isActive());
+    if (!hasEmptyInlinePayload && !addBtn.hasAttribute('data-live-stock') && !isOfficialFightProduct && !bfcmActive) return;
+
     const compareEl = document.querySelector("[data-pdp-compare]");
     const discountEl = document.querySelector("[data-pdp-discount]");
     const availabilityEl = document.querySelector(".pdp-availability");
+    const noteEl = document.querySelector("[data-pdp-cta-note]");
     const mainImg = document.getElementById("pdp-main-image");
-    const selects = Array.from(document.querySelectorAll("[data-pdp-variant]"));
-    if (!addBtn || !titleEl || !priceEl) return;
+    const currency = String(priceRow.dataset.currency || addBtn.dataset.cartCurrency || "USD");
+    const baseTitle = String(titleEl.textContent || addBtn.dataset.cartName || "").trim();
+    const baseDocumentTitle = document.title;
+    const basePriceText = priceEl.textContent;
+    const baseCompareText = compareEl ? compareEl.textContent : "";
+    const baseCompareHidden = compareEl ? compareEl.hidden : true;
+    const baseDiscountText = discountEl ? discountEl.textContent : "";
+    const baseDiscountHidden = discountEl ? discountEl.hidden : true;
+    const baseAvailability = availabilityEl ? availabilityEl.textContent : "";
+    const baseImage = mainImg ? mainImg.getAttribute("src") || "" : "";
+    const baseCartPrice = addBtn.dataset.cartPrice || "";
+    let liveProduct = null;
 
-    const baseName = String(product.name || addBtn.dataset.cartName || "").trim();
-    const baseBrand = String(product.brand || addBtn.dataset.cartBrand || "").trim();
-    const baseVariant = defaultVariantRecord(product);
-
-    function currentVariant() {
-      if (!selects.length) return defaultVariantRecord(product);
-      const values = selects.map((select) => String(select.value || "").trim());
-      if (values.some((value) => !value)) return null;
-      return findVariantBySelectedValues(product, values);
+    function syncOptionChipsForSelect(select) {
+      const next = select.nextElementSibling;
+      if (!next || !next.classList.contains("pdp-option-chips")) return;
+      Array.from(next.children).forEach((button) => {
+        const selected = button.dataset.value === select.value;
+        button.classList.toggle("is-selected", selected);
+        button.setAttribute("aria-pressed", String(selected));
+      });
     }
 
-    function render() {
-      const resolved = currentVariant();
-      const variant = resolved || baseVariant;
-      const variantTitle = variant && variant.title ? variant.title : "";
-      const mergedName = variantTitle ? baseName + " - " + variantTitle : baseName;
-      const priceCents = variant
-        ? variantRecordPriceCents(variant, product)
-        : Math.round(Number(product.price_cents || 0));
-      const compareCents = variant
-        ? variantRecordCompareAtCents(variant, product)
-        : Math.round(Number(product.compare_at_price_cents || 0));
-      /* The gallery-scored pick (assets/cart.js PDP image fixer) is more
-         reliable than variant.image_url from the catalog data, which can
-         point at a sibling flavor's photo. */
-      const galleryPick =
-        resolved && window.AthletonicPdpImage
-          ? window.AthletonicPdpImage.pick(
-              selects.map((s) => String(s.value || "").trim()).filter(Boolean)
-            )
-          : null;
-      const imageUrl =
-        galleryPick || variantImageUrl(variant) || String(product.image || "").trim();
-      titleEl.textContent = mergedName;
-      document.title = baseBrand
-        ? mergedName + " — " + baseBrand + " | Athletonic"
-        : mergedName + " | Athletonic";
-      priceEl.textContent = formatMoneyFromCents(priceCents, product.currency || "USD");
+    function autoSelectInitialOptions() {
+      const requestedVariant = new URLSearchParams(window.location.search).get("variant") || "";
+      const requestedTail = requestedVariant.includes("::")
+        ? requestedVariant.split("::").pop().trim().toLowerCase()
+        : requestedVariant.trim().toLowerCase();
+      selects.forEach((select) => {
+        if (String(select.value || "").trim()) {
+          syncOptionChipsForSelect(select);
+          return;
+        }
+        const validOptions = Array.from(select.options).filter(
+          (opt) => opt.value && !opt.disabled && !opt.hidden
+        );
+        if (!validOptions.length) return;
+        let matched = null;
+        if (requestedTail) {
+          const normReq = requestedTail.replace(/[^a-z0-9]+/g, "");
+          matched = validOptions.find((opt) => {
+            const normVal = String(opt.value || "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "");
+            return normVal === normReq || normReq.endsWith(normVal);
+          });
+        }
+        select.value = (matched || validOptions[0]).value;
+        syncOptionChipsForSelect(select);
+      });
+    }
+
+    function clearVariantMetadata() {
+      addBtn.dataset.cartVariantId = "";
+      addBtn.dataset.cartSelectedOptions = "{}";
+      addBtn.dataset.cartSku = "";
+      addBtn.dataset.cartVariant = "";
+      addBtn.dataset.cartName = baseTitle;
+      addBtn.dataset.cartImage = baseImage;
+      addBtn.dataset.cartPrice = baseCartPrice;
+    }
+
+    function restoreBaseState() {
+      titleEl.textContent = baseTitle;
+      document.title = baseDocumentTitle;
+      if (liveProduct && Number(liveProduct.price_cents) > 0) {
+        const liveBasePrice = Number(liveProduct.price_min_cents || liveProduct.price_cents);
+        const liveBaseCompare = Number(liveProduct.compare_at_price_cents || 0);
+        priceEl.textContent = formatMoneyFromCents(liveBasePrice, currency);
+        if (compareEl) {
+          compareEl.hidden = !(liveBaseCompare > liveBasePrice);
+          compareEl.textContent = liveBaseCompare > liveBasePrice
+            ? formatMoneyFromCents(liveBaseCompare, currency)
+            : "";
+        }
+        if (discountEl) {
+          const pct = liveBaseCompare > liveBasePrice
+            ? Math.round(((liveBaseCompare - liveBasePrice) / liveBaseCompare) * 100)
+            : 0;
+          discountEl.hidden = !(liveBaseCompare > liveBasePrice);
+          discountEl.textContent = liveBaseCompare > liveBasePrice
+            ? (pct >= 1 ? "-" + pct + "%" : "Limited offer")
+            : "";
+        }
+      } else {
+        priceEl.textContent = basePriceText;
+        if (compareEl) {
+          compareEl.textContent = baseCompareText;
+          compareEl.hidden = baseCompareHidden;
+        }
+        if (discountEl) {
+          discountEl.textContent = baseDiscountText;
+          discountEl.hidden = baseDiscountHidden;
+        }
+      }
+      if (availabilityEl) availabilityEl.textContent = baseAvailability;
+      if (mainImg && baseImage) mainImg.src = baseImage;
+      clearVariantMetadata();
+      addBtn.disabled = true;
+      addBtn.textContent = "Select options";
+      if (noteEl) noteEl.textContent = "";
+    }
+
+    function renderExplicitSelection() {
+      const values = selects.map((select) => String(select.value || "").trim());
+      if (values.some((value) => !value)) {
+        restoreBaseState();
+        return;
+      }
+      if (!liveProduct) {
+        addBtn.disabled = true;
+        addBtn.textContent = "Loading options…";
+        if (noteEl) noteEl.textContent = "Checking this option…";
+        return;
+      }
+
+      const variant = addBtn.hasAttribute('data-live-stock')
+        ? variantRecords(liveProduct).find((record) => {
+          const options = normalizeVariantSelectedOptions(record);
+          return selects.every((select) => options[select.dataset.variantName] === select.value);
+        })
+        : findVariantBySelectedValues(liveProduct, values);
+      if (!variant || variant.available === false) {
+        restoreBaseState();
+        addBtn.textContent = "Unavailable";
+        if (noteEl) noteEl.textContent = "This option is currently unavailable.";
+        return;
+      }
+
+      const variantTitle = String(variant.title || values.join(" / ")).trim();
+      const mergedTitle = variantTitle ? baseTitle + " - " + variantTitle : baseTitle;
+      const priceCents = variantRecordPriceCents(variant, liveProduct);
+      const compareCents = variantRecordCompareAtCents(variant, liveProduct);
+      const selectedOptions = normalizeVariantSelectedOptions(variant);
+      const imageUrl = variantImageUrl(variant) || baseImage;
+
+      titleEl.textContent = mergedTitle;
+      document.title = mergedTitle + baseDocumentTitle.slice(baseTitle.length);
+      priceEl.textContent = formatMoneyFromCents(priceCents, currency);
       if (compareEl) {
         compareEl.hidden = !(compareCents > priceCents);
         compareEl.textContent = compareCents > priceCents
-          ? formatMoneyFromCents(compareCents, product.currency || "USD")
+          ? formatMoneyFromCents(compareCents, currency)
           : "";
       }
       if (discountEl) {
+        const discountPct = compareCents > priceCents
+          ? Math.round(((compareCents - priceCents) / compareCents) * 100)
+          : 0;
         discountEl.hidden = !(compareCents > priceCents);
-        discountEl.textContent = compareCents > priceCents ? "Limited offer" : "";
+        discountEl.textContent = compareCents > priceCents
+          ? (discountPct >= 1 ? "-" + discountPct + "%" : "Limited offer")
+          : "";
       }
+      const isHeavyBackorder = Boolean(
+        variant.backorder_lead_time ||
+        (/^official-(twins|topking)-/i.test(productId) && /\b(?:18|20)\s*oz\b/i.test(variantTitle))
+      );
       if (availabilityEl) {
-        availabilityEl.textContent = "In stock · Sold by Athletonic";
+        availabilityEl.textContent = isHeavyBackorder
+          ? "Made to order (Backorder) · Estimated delivery: 3 weeks"
+          : "In stock · Sold by Athletonic";
+        availabilityEl.style.color = isHeavyBackorder ? "#B45309" : "";
+        availabilityEl.style.fontWeight = isHeavyBackorder ? "600" : "";
       }
       if (mainImg && imageUrl) {
-        /* Without a full selection, keep the page's default image instead of
-           swapping to the default variant's (possibly mismatched) photo. */
-        if (resolved || !selects.length) {
-          mainImg.src = imageUrl;
-          if (window.AthletonicPdpImage) window.AthletonicPdpImage.markActive(imageUrl);
-        }
-        mainImg.alt = mergedName;
+        mainImg.src = imageUrl;
+        mainImg.alt = mergedTitle;
+        if (window.AthletonicPdpImage) window.AthletonicPdpImage.markActive(imageUrl);
       }
 
-      addBtn.dataset.cartProductId = String(product.id || "");
-      addBtn.dataset.cartId = String(product.id || "");
-      addBtn.dataset.cartBrand = baseBrand;
-      addBtn.dataset.cartName = mergedName;
-      addBtn.dataset.cartPrice = ((priceCents || 0) / 100).toFixed(2);
-      addBtn.dataset.cartCurrency = String(product.currency || "USD");
-      addBtn.dataset.cartImage = imageUrl;
-      addBtn.dataset.cartVariantId = variant && variant.variant_id ? String(variant.variant_id) : "";
-      addBtn.dataset.cartSelectedOptions = JSON.stringify(normalizeVariantSelectedOptions(variant));
-      addBtn.dataset.cartSku = variant && variant.sku ? String(variant.sku) : "";
+      addBtn.dataset.cartVariantId = String(variant.variant_id || "");
+      addBtn.dataset.cartSelectedOptions = JSON.stringify(selectedOptions);
+      addBtn.dataset.cartSku = String(variant.sku || "");
       addBtn.dataset.cartVariant = variantTitle;
+      addBtn.dataset.cartName = mergedTitle;
+      addBtn.dataset.cartImage = imageUrl;
+      addBtn.dataset.cartPrice = (priceCents / 100).toFixed(2);
+      addBtn.disabled = !addBtn.dataset.cartVariantId;
+      addBtn.textContent = addBtn.disabled ? "Unavailable" : "Add to cart";
+      if (noteEl) {
+        if (addBtn.disabled) {
+          noteEl.textContent = "This option is currently unavailable.";
+        } else {
+          const activeColorInput = document.querySelector("[data-pdp-glove-colors] select");
+          const activeColorText = activeColorInput && activeColorInput.selectedIndex >= 0
+            ? activeColorInput.options[activeColorInput.selectedIndex].textContent
+            : "";
+          const summaryParts = [];
+          selects.forEach((sel) => {
+            if (sel.value) summaryParts.push((sel.dataset.variantName || "Size") + ": " + sel.value);
+          });
+          if (activeColorText) summaryParts.push("Color: " + activeColorText);
+          if (isHeavyBackorder) summaryParts.push("Backorder: Ships in approx. 3 weeks");
+          noteEl.textContent = summaryParts.join(" / ");
+          noteEl.style.color = isHeavyBackorder ? "#B45309" : "";
+          noteEl.style.fontWeight = isHeavyBackorder ? "600" : "";
+        }
+      }
     }
 
-    render();
-    selects.forEach((select) => {
-      select.addEventListener("change", () => {
-        window.requestAnimationFrame(render);
-      });
-    });
-  }
-
-  function refreshPdpFromLiveCatalog() {
-    const addBtn = document.querySelector("[data-pdp-add-button]");
-    if (!addBtn) return;
-
-    const productId = normalizeProductId(addBtn.dataset.cartProductId || addBtn.dataset.cartId);
-    if (!productId) return;
+    clearVariantMetadata();
+    function bindSelect(select) {
+      select.addEventListener("change", (event) => {
+        event.stopImmediatePropagation();
+        syncOptionChipsForSelect(select);
+        window.requestAnimationFrame(renderExplicitSelection);
+      }, true);
+    }
+    selects.forEach(bindSelect);
+    autoSelectInitialOptions();
 
     fetchLiveCatalogProducts([productId]).then((products) => {
-      if (products[0]) applyLivePdpProduct(products[0]);
+      liveProduct = products.find(
+        (product) => normalizeProductId(product && product.id) === productId
+      ) || null;
+      if (liveProduct && addBtn.hasAttribute('data-live-stock')) {
+        const container = selects[0].closest('.pdp-variants');
+        if (container) {
+          const availableVariants = variantRecords(liveProduct).filter((variant) => variant.available !== false);
+          const names = Array.from(new Set(availableVariants.flatMap((variant) => Object.keys(normalizeVariantSelectedOptions(variant)))));
+          container.innerHTML = names.map((name) => {
+            const values = Array.from(new Set(availableVariants.map((variant) => normalizeVariantSelectedOptions(variant)[name]).filter(Boolean)));
+            return '<label class="pdp-variant"><span class="pdp-variant-label">' + esc(name) +
+              '</span><select data-pdp-variant data-variant-name="' + esc(name) + '" required><option value="">Select ' + esc(name) + '…</option>' +
+              values.map((value) => '<option value="' + esc(value) + '">' + esc(value) + '</option>').join('') + '</select></label>';
+          }).join('');
+          selects.splice(0, selects.length, ...container.querySelectorAll('[data-pdp-variant]'));
+          selects.forEach(bindSelect);
+        }
+        addBtn.dataset.liveStockReady = 'true';
+      }
+      autoSelectInitialOptions();
+      if (selects.every((select) => String(select.value || "").trim())) {
+        renderExplicitSelection();
+      }
     });
   }
 
@@ -983,6 +2576,7 @@
 
   function renderAccountPanel() {
     if (!accountPanel) return;
+    const prefix = pagePathPrefix();
     let actions = accountPanel.querySelector("[data-account-actions]");
     if (!actions) {
       actions = document.createElement("div");
@@ -998,19 +2592,15 @@
       }
     }
 
-    const prefix = pagePathPrefix();
     const title = accountPanel.querySelector("#account-title");
     const eyebrow = accountPanel.querySelector(".drawer-eyebrow");
     const session = getStoredAuthSession();
     const returnTo = encodeURIComponent(window.location.href);
-
-    const quickLinks =
-      '<div class="account-action-grid">' +
-        '<a href="' + prefix + 'pages/orders.html">Your orders</a>' +
-        '<a href="' + prefix + 'pages/order-tracking.html">Track a package</a>' +
-        '<a href="' + prefix + 'pages/returns.html">Returns</a>' +
-        '<a href="' + prefix + 'pages/daily-deals.html">Today\u2019s deals</a>' +
-      '</div>';
+    if (accountForm) accountForm.hidden = true;
+    if (eyebrow) {
+      eyebrow.className = "account-panel-logo";
+      eyebrow.innerHTML = '<img src="' + prefix + 'assets/logo.png" alt="Athletonic" width="1536" height="1024" decoding="async">';
+    }
 
     if (session && session.user) {
       const meta = session.user.user_metadata || {};
@@ -1018,23 +2608,34 @@
       const firstName = fullName
         ? fullName.trim().split(" ")[0]
         : (session.user.email || "").split("@")[0];
-      if (eyebrow) eyebrow.textContent = "Account";
       if (title) title.textContent = "Hello, " + (firstName || "athlete");
       actions.innerHTML =
-        '<a class="account-action-primary" href="' + prefix + 'pages/account.html">Your account</a>' +
-        quickLinks +
+        '<p class="account-user-email">' + escapeMarkup(session.user.email || "") + '</p>' +
+        '<a class="account-panel-link" href="/account"><span>Your account</span><small>Orders, details and security</small></a>' +
         '<button type="button" class="account-action-signout" data-account-signout>Sign out</button>';
     } else {
-      if (eyebrow) eyebrow.textContent = "Account";
-      if (title) title.textContent = "Hello, sign in";
+      if (title) title.textContent = "Welcome";
       actions.innerHTML =
-        '<a class="account-action-primary" href="' + prefix + 'pages/login.html?return_to=' + returnTo + '">Sign in</a>' +
-        '<p class="account-action-note">New customer? <a href="' + prefix + 'pages/login.html?return_to=' + returnTo + '">Create your account</a>.</p>' +
-        quickLinks;
+        '<a class="account-action-primary" href="/login?return_to=' + returnTo + '">Sign in</a>' +
+        '<a class="account-action-secondary" href="/login?return_to=' + returnTo + '&tab=create">Create account</a>';
     }
   }
 
-  function signOutFromPanel() {
+  async function signOutFromPanel() {
+    const session = getStoredAuthSession();
+    if (session && session.access_token && SUPABASE_PUBLIC_URL && SUPABASE_PUBLIC_KEY) {
+      try {
+        await fetch(String(SUPABASE_PUBLIC_URL).replace(/\/$/, "") + "/auth/v1/logout", {
+          method: "POST",
+          headers: {
+            apikey: SUPABASE_PUBLIC_KEY,
+            Authorization: "Bearer " + session.access_token,
+          },
+        });
+      } catch (e) {
+        /* Local sign-out still completes when the network is unavailable. */
+      }
+    }
     try {
       localStorage.removeItem(SB_SESSION_KEY);
     } catch (e) {
@@ -1048,8 +2649,8 @@
       const session = getStoredAuthSession();
       const prefix = pagePathPrefix();
       window.location.href = session
-        ? prefix + "pages/account.html"
-        : prefix + "pages/login.html?return_to=" + encodeURIComponent(window.location.href);
+        ? "/account"
+        : "/login?return_to=" + encodeURIComponent(window.location.href);
       return;
     }
     renderAccountPanel();
@@ -1068,7 +2669,10 @@
       session && session.user && session.user.email ? session.user.email : "";
     const email = sessionEmail || storageGet(GUEST_EMAIL_KEY, "");
     if (accountEmail) accountEmail.value = email;
-    if (checkoutEmail) checkoutEmail.value = email;
+    if (checkoutEmail) {
+      checkoutEmail.value = email;
+      checkoutEmail.setCustomValidity("");
+    }
     if (accountLabel) {
       const session = getStoredAuthSession();
       if (session && session.user) {
@@ -1092,28 +2696,109 @@
 
   const CHECKOUT_COPY = {
     en: {
-      submit: "Submit order request",
-      pending: "Submitting your order request...",
+      submit: "Continue to checkout",
+      pending: "Opening secure checkout...",
       note:
-        "INTERNATIONAL ORDER NOTICE: This is not a pricing error. Shipping, customs duties, and local taxes vary by destination, so the amount shown is the merchandise subtotal only. Submit your order request and an Athletonic sales agent will contact you with the confirmed final total and payment instructions before you pay. Free shipping on orders over US$199 applies to Latin America only and does not apply to the U.S. or Canada.",
+        "Next: delivery and secure payment. Your cart stays saved.",
+      inlineNote: "Enter your delivery details above, then continue to secure payment.",
+      cart: "Your cart",
+      cartStep: "Cart",
+      paymentStep: "Delivery & payment",
+      guest: "Checkout as a guest",
+      account: "Your details",
+      contact: "Email for your order",
+      restored: "Your items are saved. Continue whenever you're ready.",
+      retry: "We couldn't open checkout. Your items are saved — please try again.",
+      emailMissing: "Enter your email so we can send your order confirmation.",
+      emailInvalid: "Please check your email address.",
     },
     es: {
-      submit: "Enviar solicitud de pedido",
-      pending: "Enviando solicitud de pedido...",
+      submit: "Continuar al pago",
+      pending: "Abriendo el pago seguro...",
       note:
-        "AVISO PARA PEDIDOS INTERNACIONALES: Esto no es un error de precio. El envío, los aranceles de aduana y los impuestos locales varían según el destino, por eso la cantidad mostrada corresponde solo al subtotal de productos. Envía tu solicitud y un agente de Athletonic se comunicará contigo con el total final confirmado y las instrucciones de pago antes de que pagues. El envío gratis en pedidos mayores a US$199 aplica solo para Latinoamérica y no aplica para Estados Unidos ni Canadá.",
+        "Siguiente paso: entrega y pago seguro. Tu carrito queda guardado.",
+      inlineNote: "Completa los datos de entrega y continúa al pago seguro.",
+      cart: "Tu carrito",
+      cartStep: "Carrito",
+      paymentStep: "Entrega y pago",
+      guest: "Compra como invitado",
+      account: "Tus datos",
+      contact: "Email para tu pedido",
+      restored: "Tus productos siguen guardados. Continúa cuando quieras.",
+      retry: "No pudimos abrir el pago. Tus productos siguen guardados; inténtalo de nuevo.",
+      emailMissing: "Introduce tu email para recibir la confirmación del pedido.",
+      emailInvalid: "Revisa tu dirección de email.",
     },
   };
 
   function checkoutCopy() {
+    if(window.AthletonicI18n&&window.AthletonicI18n.t)return Object.fromEntries(Object.entries(CHECKOUT_COPY.en).map(([key,text])=>[key,window.AthletonicI18n.t(text)]));
     return isSpanishPage() ? CHECKOUT_COPY.es : CHECKOUT_COPY.en;
   }
 
   function applyCheckoutLabels() {
     const copy = checkoutCopy();
-    if (checkoutSubmit) checkoutSubmit.textContent = copy.submit;
-    const note = checkoutForm ? $(".form-note", checkoutForm) : null;
-    if (note) note.textContent = copy.note;
+    if (checkoutSubmit) checkoutSubmit.textContent = checkoutBusy ? copy.pending : copy.submit;
+    if (!checkoutForm) return;
+    checkoutForm.querySelectorAll('.checkout-international-notice').forEach((notice) => notice.remove());
+    if (cartDrawer) {
+      cartDrawer.dataset.friendlyCheckout = "";
+      const title = $("#cart-title", cartDrawer);
+      if (title) title.textContent = copy.cart;
+      const header = $(".drawer-header", cartDrawer);
+      let steps = $(".checkout-steps", cartDrawer);
+      if (header && !steps) {
+        steps = document.createElement("ol");
+        steps.className = "checkout-steps";
+        steps.setAttribute("aria-label", "Checkout");
+        steps.innerHTML = '<li aria-current="step"><span>1</span><b data-checkout-cart-step></b></li><li><span>2</span><b data-checkout-payment-step></b></li>';
+        header.appendChild(steps);
+      }
+      if (steps) {
+        $("[data-checkout-cart-step]", steps).textContent = copy.cartStep;
+        $("[data-checkout-payment-step]", steps).textContent = copy.paymentStep;
+      }
+    }
+    // All templates use the same compact contact section and status placement.
+    if (checkoutStatus) {
+      checkoutStatus.classList.add("form-status", "checkout-status");
+      if (!checkoutForm.contains(checkoutStatus)) checkoutForm.insertBefore(checkoutStatus, checkoutSubmit);
+    }
+    let contact = $(".checkout-contact", checkoutForm);
+    if (!contact && checkoutEmail) {
+      contact = document.createElement("div");
+      contact.className = "checkout-contact";
+      const label = $('label[for="' + checkoutEmail.id + '"]', checkoutForm);
+      const guest = document.createElement("p");
+      guest.className = "checkout-guest";
+      guest.dataset.checkoutGuest = "";
+      checkoutForm.insertBefore(contact, checkoutForm.firstChild);
+      contact.appendChild(guest);
+      if (label) contact.appendChild(label);
+      contact.appendChild(checkoutEmail);
+      checkoutEmail.inputMode = "email";
+      checkoutEmail.autocomplete = "email";
+      checkoutEmail.autocapitalize = "none";
+      checkoutEmail.spellcheck = false;
+      checkoutEmail.addEventListener("input", () => checkoutEmail.setCustomValidity(""));
+      checkoutEmail.addEventListener("invalid", () => {
+        checkoutEmail.setCustomValidity(checkoutEmail.value.trim() ? checkoutCopy().emailInvalid : checkoutCopy().emailMissing);
+      });
+      const total = $(".cart-total", checkoutForm);
+      if (total) checkoutForm.insertBefore(total, contact);
+    }
+    if (contact) {
+      $("[data-checkout-guest]", contact).textContent = getStoredAuthSession()?.user ? copy.account : copy.guest;
+      const label = $("label", contact);
+      if (label) label.textContent = copy.contact;
+    }
+    let note = $(".form-note", checkoutForm);
+    if (!note) {
+      note = document.createElement("p");
+      note.className = "form-note checkout-delivery-note";
+      checkoutSubmit ? checkoutSubmit.after(note) : checkoutForm.appendChild(note);
+    }
+    note.textContent = checkoutProvider === "checkout_com" ? copy.inlineNote : copy.note;
   }
 
   function readCookie(name) {
@@ -1125,31 +2810,179 @@
       ?.slice(prefix.length) || "";
   }
 
+  const ATTRIBUTION_STORAGE_KEY = "athletonic-attribution-v1";
+  const ATTRIBUTION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+  const ATTRIBUTION_PARAMS = [
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_content",
+    "utm_term",
+    "gclid",
+    "fbclid",
+  ];
+
+  function readStoredAttribution() {
+    try {
+      const raw = storageGet(ATTRIBUTION_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return null;
+      if (parsed.saved_at && Date.now() - Number(parsed.saved_at) > ATTRIBUTION_TTL_MS) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  function persistLandingAttribution() {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const existing = readStoredAttribution() || {};
+      let hasNewParam = false;
+      const next = { ...existing };
+
+      for (const key of ATTRIBUTION_PARAMS) {
+        const val = params.get(key);
+        if (val) {
+          next[key] = val;
+          hasNewParam = true;
+        }
+      }
+
+      if (!next.landing_page || hasNewParam) {
+        next.landing_page = window.location.href;
+      }
+      if (!next.referrer && document.referrer && !document.referrer.startsWith(window.location.origin)) {
+        next.referrer = document.referrer;
+      }
+      if (hasNewParam || !existing.saved_at) {
+        next.saved_at = Date.now();
+        storageSet(ATTRIBUTION_STORAGE_KEY, JSON.stringify(next));
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  persistLandingAttribution();
+
+  function trackCommerceEvent(eventName, payload) {
+    try {
+      if (typeof window.gtag === "function") {
+        window.gtag("event", eventName, payload);
+      } else {
+        window.dataLayer = window.dataLayer || [];
+        window.dataLayer.push({ event: eventName, ecommerce: payload });
+      }
+    } catch {
+      // ignore tracking errors
+    }
+  }
+
   function captureAttribution() {
     const params = new URLSearchParams(window.location.search);
+    const stored = readStoredAttribution() || {};
     const attribution = {
-      landing_page: window.location.href,
-      referrer: document.referrer || "",
+      landing_page: stored.landing_page || window.location.href,
+      referrer: stored.referrer || document.referrer || "",
       client_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "",
       fbp: readCookie("_fbp"),
       fbc: readCookie("_fbc"),
     };
 
-    for (const key of [
-      "utm_source",
-      "utm_medium",
-      "utm_campaign",
-      "utm_content",
-      "utm_term",
-      "fbclid",
-    ]) {
-      if (params.get(key)) attribution[key] = params.get(key);
+    for (const key of ATTRIBUTION_PARAMS) {
+      const value = params.get(key) || stored[key];
+      if (value) attribution[key] = value;
     }
 
     return attribution;
   }
 
+  function cartKitDiscountCents() {
+    if (cartValidation.status !== "valid") {
+      if (cartValidation.status === "invalid" || cartValidation.status === "error") return 0;
+      const groups = new Map();
+      for (const item of cart) {
+        if (!item.kitId) continue;
+        if (!groups.has(item.kitId)) groups.set(item.kitId, { products: new Set(), subtotal: 0 });
+        const group = groups.get(item.kitId);
+        group.products.add(String(item.productId || ""));
+        group.subtotal += Math.round(Number(item.price || 0) * 100) * Number(item.quantity || 0);
+      }
+      let estimatedSavings = 0;
+      for (const group of groups.values()) {
+        if (group.products.size >= 3 && group.subtotal > 0) estimatedSavings += Math.round(group.subtotal / 10);
+      }
+      return estimatedSavings;
+    }
+    const groups = new Map();
+    for (const line of cartValidation.lineItems || []) {
+      const item = cart[Number(line.input_index)];
+      if (!item?.kitId || line.valid !== true) continue;
+      if (!groups.has(item.kitId)) groups.set(item.kitId, { products: new Set(), subtotal: 0 });
+      const group = groups.get(item.kitId);
+      group.products.add(String(line.product_id || ""));
+      group.subtotal += Number(line.line_total_cents || 0);
+    }
+    let savings = 0;
+    for (const group of groups.values()) {
+      if (group.products.size >= 3) savings += Math.round(group.subtotal / 10);
+    }
+    return savings;
+  }
+
+  function renderKitSavings(subtotalCents, currency) {
+    if (!checkoutForm) return;
+    const totalRow = $(".cart-total", checkoutForm);
+    if (!totalRow) return;
+    let savingsRow = $("[data-cart-kit-savings]", checkoutForm);
+    let afterRow = $("[data-cart-kit-total]", checkoutForm);
+    if (!savingsRow) {
+      savingsRow = document.createElement("div");
+      savingsRow.className = "cart-total cart-discount-row";
+      savingsRow.dataset.cartKitSavings = "";
+      savingsRow.innerHTML = '<span>Kit Lab · 10% off</span><strong data-cart-kit-savings-amount></strong>';
+      afterRow = document.createElement("div");
+      afterRow.className = "cart-total cart-final-row";
+      afterRow.dataset.cartKitTotal = "";
+      afterRow.innerHTML = '<span>After kit discount</span><strong data-cart-kit-total-amount></strong>';
+      totalRow.after(savingsRow, afterRow);
+    }
+    const discountCents = cartKitDiscountCents();
+    savingsRow.hidden = discountCents === 0;
+    afterRow.hidden = discountCents === 0;
+    if (discountCents) {
+      $("[data-cart-kit-savings-amount]", savingsRow).textContent = "−" + formatMoneyFromCents(discountCents, currency);
+      $("[data-cart-kit-total-amount]", afterRow).textContent = formatMoneyFromCents(subtotalCents - discountCents, currency);
+    }
+  }
+
+  function renderShippingCost(subtotalCents, currency) {
+    if (!checkoutForm) return;
+    let row = $('[data-cart-shipping]', checkoutForm);
+    let total = $('[data-cart-shipping-total]', checkoutForm);
+    if (!row) {
+      row = document.createElement('div');
+      row.className = 'cart-total';
+      row.dataset.cartShipping = '';
+      row.innerHTML = '<span>' + (isSpanishPage() ? 'Envío' : 'Shipping') + '</span><strong data-cart-shipping-amount></strong>';
+      total = document.createElement('div');
+      total.className = 'cart-total cart-final-row';
+      total.dataset.cartShippingTotal = '';
+      total.innerHTML = '<span>Total</span><strong data-cart-shipping-total-amount></strong>';
+      ($('[data-cart-kit-total]', checkoutForm) || $('.cart-total', checkoutForm)).after(row, total);
+    }
+    const country = String(checkoutShippingCountry?.value || 'US').toUpperCase();
+    const estimate = country === 'US' || subtotalCents >= checkoutShippingPolicy.free_shipping_min_cents ? 0 : checkoutShippingPolicy.flat_amount_cents;
+    const shipping = cartValidation.status === 'valid' && Number.isFinite(cartValidation.shippingCents) ? cartValidation.shippingCents : estimate;
+    row.hidden = total.hidden = !cart.length || shipping === 0;
+    $('[data-cart-shipping-amount]', row).textContent = formatMoneyFromCents(shipping, currency);
+    $('[data-cart-shipping-total-amount]', total).textContent = formatMoneyFromCents(subtotalCents - cartKitDiscountCents() + shipping, currency);
+  }
+
   function renderCart() {
+    applyCheckoutLabels();
     const totalItems = cartQuantity();
     const subtotalCents =
       cartValidation.status === "valid" || cartValidation.status === "invalid"
@@ -1161,8 +2994,12 @@
       cartCount.hidden = totalItems === 0;
     }
     if (cartSubtotal) {
-      cartSubtotal.textContent = formatMoneyFromCents(subtotalCents, subtotalCurrency);
+      cartSubtotal.textContent = cart.length && subtotalCents <= 0
+        ? (cartValidation.status === "invalid" ? "Review items" : "Updating price…")
+        : formatMoneyFromCents(subtotalCents, subtotalCurrency);
     }
+    renderKitSavings(subtotalCents, subtotalCurrency);
+    renderShippingCost(subtotalCents, subtotalCurrency);
     if (!cartItems) return;
     cartItems.textContent = "";
 
@@ -1184,7 +3021,7 @@
     }
 
     if (checkoutForm) checkoutForm.hidden = false;
-    const canCheckout = !checkoutBusy && cart.length > 0 && cartValidation.valid === true;
+    const canCheckout = !checkoutBusy && cart.length > 0;
     if (checkoutSubmit) checkoutSubmit.disabled = !canCheckout;
 
     if (!checkoutBusy) {
@@ -1203,7 +3040,7 @@
           "error"
         );
       } else if (cartValidation.status === "valid") {
-        setFormStatus(checkoutStatus, "", "");
+        setFormStatus(checkoutStatus, checkoutReturnNotice, checkoutReturnNotice ? "info" : "");
       }
     }
 
@@ -1224,10 +3061,17 @@
       article.setAttribute("aria-invalid", isInvalid ? "true" : "false");
 
       const image = document.createElement("img");
-      image.src =
+      const sourceImage =
         (isValidated && validationLine && validationLine.image_url) ||
         item.image ||
         "";
+      try {
+        const thumbnail = new URL(sourceImage || "/assets/logo.png", window.location.origin);
+        if (thumbnail.hostname === "cdn.shopify.com") thumbnail.searchParams.set("width", "160");
+        image.src = thumbnail.href;
+      } catch (_) {
+        image.src = sourceImage;
+      }
       image.alt =
         isValidated && validationLine && validationLine.name
           ? validationLine.variant
@@ -1238,7 +3082,7 @@
             : item.name;
       image.width = 78;
       image.height = 78;
-      image.loading = "lazy";
+      image.loading = index < 4 ? "eager" : "lazy";
       image.decoding = "async";
 
       const body = document.createElement("div");
@@ -1257,7 +3101,8 @@
         : item.variant;
       const itemTitle = itemVariant ? itemName + " — " + itemVariant : itemName;
       const title = document.createElement("h3");
-      title.textContent = itemTitle;
+      const originalName=document.createElement('span');originalName.setAttribute('data-i18n-ignore','');originalName.textContent=itemName;title.appendChild(originalName);
+      if(itemVariant){title.appendChild(document.createTextNode(' — '));const variantText=document.createElement('span');variantText.className='cart-item-variant';variantText.textContent=itemVariant;title.appendChild(variantText);}
 
       const price = document.createElement("strong");
       const lineCurrency =
@@ -1317,44 +3162,80 @@
    * Adds a product to the cart.
    * @param {object} payload - { id, brand, name, price, currency, image, variantId?, selectedOptions? }
    */
-  function addItem(payload) {
-    if (!payload || !payload.id) return;
-    const productId = normalizeProductId(payload.productId || payload.id);
-    if (!productId) return;
-    const quantity = normalizeAddQuantity(payload.quantity);
-    const selectedOptions = normalizeSelectedOptions(payload.selectedOptions);
-    const variant = selectedOptionsLabel(selectedOptions) || String(payload.variant || "").trim();
-    const variantId = String(payload.variantId || payload.variant_id || "").trim();
-    const cartId = variantId
-      ? productId + "::" + variantId
-      : variant
-        ? productId + "::" + variant
-        : productId;
-    const existing = cart.find((cartItem) => cartItem.id === cartId);
-    if (existing) {
-      existing.quantity += quantity;
-    } else {
-      const currency = String(payload.currency || "USD").toUpperCase();
-      const price = Number(payload.price || 0);
-      cart.push({
-        id: cartId,
-        productId,
-        variantId,
-        sku: String(payload.sku || ""),
-        brand: payload.brand || "",
-        name: payload.name || "",
-        price: Number.isFinite(price) && price > 0 ? price : 0,
-        currency: /^[A-Z]{3}$/.test(currency) ? currency : "USD",
-        image: payload.image || "",
-        selectedOptions,
-        variant,
-        quantity,
-      });
+  function addItems(payloads) {
+    let added = false;
+    for (const payload of Array.isArray(payloads) ? payloads : []) {
+      if (!payload || !payload.id) continue;
+      const productId = normalizeProductId(payload.productId || payload.id);
+      if (!productId) continue;
+      const quantity = normalizeAddQuantity(payload.quantity);
+      const selectedOptions = normalizeSelectedOptions(payload.selectedOptions);
+      const variant = selectedOptionsLabel(selectedOptions) || String(payload.variant || "").trim();
+      const variantId = String(payload.variantId || payload.variant_id || "").trim();
+      const kitId = /^kl_[a-z0-9_-]{6,64}$/i.test(String(payload.kitId || payload.kit_id || ""))
+        ? String(payload.kitId || payload.kit_id)
+        : "";
+      const promoCampaign =
+        String(payload.promoCampaign || payload.promo_campaign || "").trim().toLowerCase() === "blackfridaygear"
+          ? "blackfridaygear"
+          : "";
+      const baseId = variantId
+        ? productId + "::" + variantId
+        : variant
+          ? productId + "::" + variant
+          : productId;
+      const withKitId = kitId ? baseId + "::kit:" + kitId : baseId;
+      const cartId = promoCampaign ? withKitId + "::promo:" + promoCampaign : withKitId;
+      const existing = cart.find((cartItem) => cartItem.id === cartId);
+      if (existing) {
+        existing.quantity += quantity;
+      } else {
+        const currency = String(payload.currency || "USD").toUpperCase();
+        const price = Number(payload.price || 0);
+        cart.push({
+          id: cartId,
+          productId,
+          variantId,
+          kitId,
+          promoCampaign,
+          sku: String(payload.sku || ""),
+          brand: payload.brand || "",
+          name: payload.name || "",
+          price: Number.isFinite(price) && price > 0 ? price : 0,
+          currency: /^[A-Z]{3}$/.test(currency) ? currency : "USD",
+          image: payload.image || "",
+          selectedOptions,
+          variant,
+          quantity,
+        });
+      }
+      added = true;
     }
+    if (!added) return;
     saveCart();
     setFormStatus(checkoutStatus, "", "");
     queueCartValidation();
     openCart();
+  }
+
+  function addItem(payload) {
+    addItems([payload]);
+    if (payload) {
+      const price = Number(payload.price || 0);
+      const qty = Math.max(1, Number(payload.quantity || 1));
+      trackCommerceEvent("add_to_cart", {
+        currency: String(payload.currency || "USD").toUpperCase(),
+        value: Number((price * qty).toFixed(2)),
+        items: [{
+          item_id: String(payload.productId || payload.id || ""),
+          item_name: String(payload.name || ""),
+          item_brand: String(payload.brand || ""),
+          item_variant: String(payload.variant || payload.variantId || ""),
+          price,
+          quantity: qty,
+        }],
+      });
+    }
   }
 
   function baseAddToCartPayload(button) {
@@ -1453,26 +3334,49 @@
   }
 
   async function submitCheckout(email) {
+    await checkoutProviderConfigPromise;
     const session = getStoredAuthSession();
     const sessionEmail =
       session && session.user && session.user.email ? session.user.email : "";
     // When signed in, the server trusts the token identity over body.email,
     // so send the account email to keep the client display consistent.
     const effectiveEmail = sessionEmail || email;
+    // Checkout pricing is still validated by the server. Reuse the current
+    // client validation when the cart hasn't changed instead of making the
+    // customer wait through a duplicate request.
+    await queueCartValidation({ force: cartValidation.status !== "valid", delay: false });
     const snapshot = buildCartValidationSnapshot();
-    const validation = await queueCartValidation({ force: true, delay: false });
-    if (!validation.valid) {
-      const error = new Error(
-        validation.message || "One or more items in your cart are not ready for checkout."
-      );
-      error.code = validation.code || "invalid_cart";
-      throw error;
-    }
     const payload = {
       email: effectiveEmail,
+      language: window.AthletonicI18n ? window.AthletonicI18n.get() : "en",
+      shipping_country: String(new FormData(checkoutForm).get("shipping_country") || "").toUpperCase(),
+      shipping_address: {
+        address_line1: String(new FormData(checkoutForm).get("shipping_address_line1") || "").trim(),
+        address_line2: String(new FormData(checkoutForm).get("shipping_address_line2") || "").trim(),
+        city: String(new FormData(checkoutForm).get("shipping_city") || "").trim(),
+        state: String(new FormData(checkoutForm).get("shipping_state") || "").trim(),
+        zip: String(new FormData(checkoutForm).get("shipping_postal_code") || "").trim(),
+      },
       cart: snapshot,
       attribution: captureAttribution(),
     };
+
+    trackCommerceEvent("begin_checkout", {
+      currency: String(snapshot[0]?.currency || "USD").toUpperCase(),
+      value: Number(
+        snapshot
+          .reduce((sum, item) => sum + Number(item.price || 0) * Math.max(1, Number(item.quantity || 1)), 0)
+          .toFixed(2)
+      ),
+      items: snapshot.map((item) => ({
+        item_id: String(item.productId || item.id || ""),
+        item_name: String(item.name || ""),
+        item_brand: String(item.brand || ""),
+        item_variant: String(item.variant || item.variantId || ""),
+        price: Number(item.price || 0),
+        quantity: Math.max(1, Number(item.quantity || 1)),
+      })),
+    });
 
     const headers = {
       "Content-Type": "application/json",
@@ -1507,51 +3411,117 @@
     return response.json();
   }
 
+  function loadCheckoutComScript() {
+    if (window.CheckoutWebComponents) return Promise.resolve();
+    if (window.__checkoutComFlowScriptPromise) return window.__checkoutComFlowScriptPromise;
+    window.__checkoutComFlowScriptPromise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "https://checkout-web-components.checkout.com/index.js";
+      script.async = true;
+      script.onload = resolve;
+      script.onerror = () => reject(new Error("Could not load the secure Checkout.com payment form."));
+      document.head.appendChild(script);
+    });
+    return window.__checkoutComFlowScriptPromise;
+  }
+
+  async function mountStripeEmbedded(checkout) {
+    if (!checkoutForm || !cartDrawer) throw new Error('Checkout form is unavailable.');
+    checkoutForm.hidden=true;if(cartItems)cartItems.hidden=true;cartDrawer.classList.add('stripe-embedded-open');
+    if(!document.getElementById('stripe-embedded-layout')){const style=document.createElement('style');style.id='stripe-embedded-layout';style.textContent='[data-cart-drawer].stripe-embedded-open{width:min(100vw,760px);max-width:100vw}.stripe-embedded-panel{background:#fff;padding:12px 0}.stripe-embedded-panel button{margin:12px 16px}';document.head.appendChild(style);}
+    const panel=document.createElement('section');panel.className='stripe-embedded-panel';panel.setAttribute('aria-label','Secure payment');panel.innerHTML='<p class="form-status" aria-live="polite">Loading secure payment…</p><div data-stripe-embedded></div><button type="button" class="checkout-com-flow-back">Back to cart</button>';cartDrawer.appendChild(panel);
+    let embedded;let cancelled=false;const status=panel.querySelector('p');
+    const languageAtStart=window.AthletonicI18n?window.AthletonicI18n.get():'en';let onLanguageChange;
+    async function cancelSession(){try{await fetch('/api/checkout/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({session_id:checkout.session_id,order_id:checkout.order_id,cancel_token:checkout.cancel_token})});}catch(_){}}
+    panel.querySelector('button').addEventListener('click',()=>{cancelled=true;window.removeEventListener('athletonic:languagechange',onLanguageChange);if(embedded)embedded.destroy();cancelSession();panel.remove();checkoutForm.hidden=false;if(cartItems)cartItems.hidden=false;cartDrawer.classList.remove('stripe-embedded-open');checkoutBusy=false;renderCart();});
+    onLanguageChange=function(e){if(e.detail.language!==languageAtStart&&panel.isConnected){panel.querySelector('button').click();setFormStatus(checkoutStatus,'Language updated. Continue to secure payment.','info');}};window.addEventListener('athletonic:languagechange',onLanguageChange);
+    try{
+      if(!window.Stripe){if(!window.__athletonicStripeScript)window.__athletonicStripeScript=new Promise((resolve,reject)=>{const script=document.createElement('script');script.src='https://js.stripe.com/v3/';script.onload=resolve;script.onerror=()=>reject(new Error('Could not load the secure payment form.'));document.head.appendChild(script);});await window.__athletonicStripeScript;}
+      if(cancelled)return;
+      embedded=await window.Stripe(checkout.public_key,{locale:checkout.locale||'en'}).initEmbeddedCheckout({fetchClientSecret:async()=>checkout.client_secret,onComplete:()=>{const p=new URLSearchParams({transfer:'1',order_reference:checkout.order_reference,session_id:checkout.session_id});window.location.assign('/order-confirmation?'+p.toString());}});
+      if(cancelled){embedded.destroy();return;}embedded.mount(panel.querySelector('[data-stripe-embedded]'));status.textContent='Complete your secure payment below.';
+    }catch(error){status.textContent=error.message||'Payment form could not load. Your cart is saved.';await cancelSession();}
+  }
+
+  async function mountCheckoutComFlow(checkout) {
+    if (!checkoutForm || !cartDrawer) throw new Error("Checkout form is unavailable.");
+    checkoutForm.hidden = true;
+    const panel = document.createElement("section");
+    panel.className = "checkout-com-flow-panel";
+    panel.setAttribute("aria-label", "Secure payment");
+    panel.innerHTML =
+      '<p class="form-status" data-checkout-com-flow-status aria-live="polite">Loading secure payment form…</p>' +
+      '<div data-checkout-com-flow></div>' +
+      '<button type="button" class="checkout-com-flow-back" data-checkout-com-flow-back>Back to cart</button>';
+    cartDrawer.appendChild(panel);
+    const status = panel.querySelector("[data-checkout-com-flow-status]");
+    panel.querySelector("[data-checkout-com-flow-back]").addEventListener("click", () => {
+      panel.remove();
+      checkoutForm.hidden = false;
+      checkoutBusy = false;
+      renderCart();
+    });
+    try {
+      await loadCheckoutComScript();
+      const checkoutUi = await window.CheckoutWebComponents({
+        paymentSession: checkout.payment_session,
+        publicKey: checkout.public_key,
+        environment: checkout.environment || "sandbox",
+        onPaymentCompleted: (_component, paymentResponse) => {
+          const paymentId = String(paymentResponse && paymentResponse.id || "");
+          if (!paymentId) {
+            if (status) status.textContent = "Payment submitted. We are waiting for confirmation.";
+            return;
+          }
+          const params = new URLSearchParams({
+            provider: "checkout_com",
+            order_reference: checkout.order_reference,
+            "cko-payment-id": paymentId,
+          });
+          window.location.assign("/order-confirmation?" + params.toString());
+        },
+      });
+      checkoutUi.create("flow").mount(panel.querySelector("[data-checkout-com-flow]"));
+      if (status) status.textContent = "Choose a payment method to complete your order.";
+    } catch (error) {
+      if (status) status.textContent = error.message || "Could not load Checkout.com. Your cart is still saved.";
+      checkoutBusy = false;
+    }
+  }
+
   function showCheckoutNoticeFromUrl() {
     if (!checkoutStatus) return;
     const params = new URLSearchParams(window.location.search);
     if (params.get("checkout") === "cancelled") {
-      const reference = params.get("order_reference");
+      checkoutReturnNotice = checkoutCopy().restored;
       setFormStatus(
         checkoutStatus,
-        reference
-          ? "Checkout was cancelled. Your cart is still here. Reference: " + reference
-          : "Checkout was cancelled. Your cart is still here.",
-        "error"
+        checkoutReturnNotice,
+        "info"
       );
       openCart();
     }
   }
 
-  // Search navigation: the submit handler attaches whenever the form exists.
-  // On the catalog page the live-search module (below) owns submit and renders
-  // results from data/athletonic-catalog.json. Everywhere else, submitting the
-  // search navigates to the catalog page carrying the query string.
-  const onCatalogResultsPage = /\/pages\/catalog\.html$/.test(
-    window.location.pathname
-  );
-
-  function catalogResultsUrl(query, category) {
-    const onSubPath = /\/(pages|product)\//.test(window.location.pathname);
-    const base = (onSubPath ? "../" : "./") + "pages/catalog.html";
-    const params = new URLSearchParams();
-    if (query) params.set("q", query);
-    if (category && category !== "all") params.set("category", category);
-    const qs = params.toString();
-    return qs ? base + "?" + qs : base;
-  }
-
-  if (searchForm && !onCatalogResultsPage) {
-    searchForm.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const formData = new FormData(searchForm);
-      const query = String(formData.get("q") || "").trim();
-      const category = String(formData.get("category") || "all");
-      window.location.href = catalogResultsUrl(query, category);
-    });
-  }
-
   document.addEventListener("click", (event) => {
+    const quickAddButton = event.target.closest("[data-quick-add]");
+    if (quickAddButton) {
+      event.preventDefault();
+      const card = quickAddButton.closest("[data-product-id]");
+      const productId =
+        quickAddButton.dataset.productId ||
+        (card && card.getAttribute("data-product-id")) ||
+        "";
+      const productHref =
+        quickAddButton.dataset.productHref ||
+        quickAddButton.getAttribute("href") ||
+        (card && $(".product-card-link", card)
+          ? $(".product-card-link", card).getAttribute("href")
+          : "");
+      openQuickAdd(productId, productHref, quickAddButton);
+      return;
+    }
+
     const closeButton = event.target.closest(
       "[data-cart-close], [data-account-close]"
     );
@@ -1607,6 +3577,10 @@
       departmentNav.classList.toggle("is-open", open);
     };
     navToggle.addEventListener("click", () => {
+      if (mobileViewport.matches) {
+        showMobileCategories(navToggle);
+        return;
+      }
       const open = navToggle.getAttribute("aria-expanded") === "true";
       setNavOpen(!open);
     });
@@ -1617,6 +3591,13 @@
       if (event.key === "Escape") setNavOpen(false);
     });
   }
+
+  document.addEventListener("click", (event) => {
+    const trigger = event.target.closest("[data-mobile-categories]");
+    if (!trigger || !mobileViewport.matches) return;
+    event.preventDefault();
+    showMobileCategories(trigger);
+  });
 
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && drawerOverlay && !drawerOverlay.hidden) {
@@ -1657,6 +3638,8 @@
       storageSet(GUEST_EMAIL_KEY, email);
       hydrateEmailFields();
       checkoutBusy = true;
+      checkoutReturnNotice = "";
+      applyCheckoutLabels();
       if (checkoutSubmit) checkoutSubmit.disabled = true;
       setFormStatus(checkoutStatus, checkoutCopy().pending, "pending");
       try {
@@ -1677,23 +3660,31 @@
         } else {
           storageRemove(LAST_TRANSFER_ORDER_KEY);
         }
-        cart = [];
-        saveCart();
+        if (checkout.provider === "stripe" && checkout.client_secret) {await mountStripeEmbedded(checkout);return;}
+        if (checkout.provider === "checkout_com") {
+          await mountCheckoutComFlow(checkout);
+          return;
+        }
+        let checkoutUrl;
+        try {
+          checkoutUrl = new URL(String(checkout.url || ""));
+          if (checkoutUrl.protocol !== "https:") throw new Error("Invalid checkout URL");
+        } catch (_) {
+          throw new Error(checkoutCopy().retry);
+        }
         setFormStatus(
           checkoutStatus,
-          checkout.customer_email_sent === false
-            ? "Order received. Athletonic sales will follow up with the final cost and bank transfer instructions."
-            : "Order received. Check your email for the final cost and bank transfer instructions.",
+          "Opening secure checkout...",
           "success"
         );
-        window.location.assign(checkout.url);
+        window.location.assign(checkoutUrl.href);
       } catch (error) {
         console.error(error);
         checkoutBusy = false;
         renderCart();
         setFormStatus(
           checkoutStatus,
-          error.message || "Could not place the order. Your cart is still saved here.",
+          error instanceof TypeError ? checkoutCopy().retry : error.message || checkoutCopy().retry,
           "error"
         );
       }
@@ -1785,9 +3776,66 @@
     });
   }
 
+  function initAllbirdsPdpPrices() {
+    const button = document.querySelector('[data-pdp-add-button][data-cart-brand="Allbirds"]');
+    const current = document.querySelector("[data-pdp-price]");
+    if (!button || !current) return;
+
+    const productId = button.dataset.cartProductId || button.dataset.cartId;
+    const compare = document.querySelector("[data-pdp-compare]");
+    const badge = document.querySelector("[data-pdp-discount]");
+    let product;
+
+    function updatePrice() {
+      if (!product) return;
+      const variant = product.variants.find((entry) => entry.variant_id === button.dataset.cartVariantId);
+      const priced = variant || product;
+      const currency = priced.currency || "USD";
+      const compareCents = priced.compare_at_price_cents || 0;
+      current.textContent = formatMoneyFromCents(priced.price_cents, currency);
+      button.dataset.cartPrice = (priced.price_cents / 100).toFixed(2);
+      button.dataset.cartPriceCents = String(priced.price_cents);
+      if (compare) {
+        compare.hidden = !compareCents;
+        compare.textContent = compareCents ? formatMoneyFromCents(compareCents, currency) : "";
+      }
+      if (badge) {
+        badge.hidden = !priced.campaign_badge;
+        badge.textContent = priced.campaign_badge || "";
+      }
+    }
+
+    async function refreshPrice() {
+      try {
+        const response = await fetch("/api/catalog/products?ids=" + encodeURIComponent(productId), { cache: "no-store" });
+        if (!response.ok) throw new Error("Could not load Allbirds price");
+        const data = await response.json();
+        product = data.products.find((entry) => entry.id === productId);
+        updatePrice();
+        const campaign = data.allbirds_campaign;
+        if (campaign?.active) {
+          const remaining = campaign.ends_at_ms - campaign.server_now_ms;
+          setTimeout(refreshPrice, Math.min(remaining + 100, 2147483647));
+        } else if (cart.some((item) => item.brand === "Allbirds")) {
+          queueCartValidation({ force: true });
+        }
+      } catch (_) {
+        setTimeout(refreshPrice, 5000);
+      }
+    }
+
+    document.querySelectorAll("[data-pdp-variant]").forEach((select) => {
+      select.addEventListener("change", () => queueMicrotask(updatePrice));
+    });
+    refreshPrice();
+  }
+
+  initAllbirdsPdpPrices();
+
   // Public API used by PDP-specific code.
   window.AthletonicCart = {
     addItem,
+    addItems,
     openCart,
     clear() {
       cart = [];
@@ -1796,8 +3844,153 @@
     },
     formatMoney,
     refreshVisibleCatalogCards,
-    refreshPdpFromLiveCatalog,
+    initEmptyInlinePdpController,
   };
+})();
+
+/* ── PDP recommendations ──────────────────────────────────────────────────
+   Recommendations are always sourced from the active published catalog, so
+   removed brands and stale static cards cannot reappear on product pages. */
+(function () {
+  "use strict";
+
+  var activeBrands = new Set([
+    "Boon", "Fairtex", "Manta Sleep", "MuscleTech", "Nike", "Ghost Nutrition",
+    "GHOST", "Optimum Nutrition", "Primo", "Raja Boxing", "Schiek",
+    "Shock Doctor", "Top King", "Twins Special", "Windy"
+  ]);
+  var recommendationBrandOrder = [
+    "Twins Special", "Top King", "Boon", "Fairtex", "Raja Boxing", "Primo",
+    "Windy", "Optimum Nutrition", "MuscleTech", "Ghost Nutrition", "GHOST",
+    "Schiek", "Shock Doctor", "Manta Sleep", "Nike"
+  ];
+
+  function escapeHtml(value) {
+    return String(value || "").replace(/[&<>'"]/g, function (character) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[character];
+    });
+  }
+
+  function productType(product) {
+    var text = [product.name, product.search, product.section_id, product.section_title, product.category_text].join(" ").toLowerCase();
+    if (/heavy\s*bags?|sandbags?|banana\s*bag/.test(text)) return "heavy-bags";
+    if (/shin\s*guards?|shinguards?/.test(text)) return "shin-guards";
+    if (/\bgloves?\b|bag\s*mitts?/i.test(product.name || '') && !/deodorizer|key\s*(?:ring|chain)|hand\s*wrap|\btape\b|bundle/i.test(product.name || '')) return "gloves";
+    if (/\bshorts?\b/.test(text)) return "shorts";
+    if (/pads?|mitts?/.test(text)) return "pads";
+    if (/t-?shirts?|singlets?|tank\s*tops?|sauna\s*suits?|apparel/.test(text)) return "apparel";
+    return String(product.section_id || product.section_title || product.category_text || "other").toLowerCase();
+  }
+
+  function diversePicks(products, limit) {
+    var byBrand = new Map();
+    products.forEach(function (product) {
+      var brand = product.brand || "Other";
+      if (!byBrand.has(brand)) byBrand.set(brand, []);
+      byBrand.get(brand).push(product);
+    });
+    var brands = Array.from(byBrand.keys()).sort(function (a, b) {
+      var ai = recommendationBrandOrder.indexOf(a);
+      var bi = recommendationBrandOrder.indexOf(b);
+      return (ai < 0 ? 999 : ai) - (bi < 0 ? 999 : bi) || a.localeCompare(b);
+    });
+    var picks = [];
+    while (picks.length < limit && brands.length) {
+      brands.slice().forEach(function (brand) {
+        if (picks.length >= limit) return;
+        var next = byBrand.get(brand).shift();
+        if (next) picks.push(next);
+        if (!byBrand.get(brand).length) brands.splice(brands.indexOf(brand), 1);
+      });
+    }
+    return picks;
+  }
+
+  function loadGloveRecommendations() {
+    if (window.AthletonicGloveCatalog) return window.AthletonicGloveCatalog.load();
+    var style = document.createElement('link');
+    style.rel = 'stylesheet'; style.href = '/assets/glove-model-cards.css?v=20261006-fix3';
+    document.head.appendChild(style);
+    return ['glove-models', 'glove-thumbnail-images', 'glove-model-cards', 'glove-catalog-everywhere'].reduce(function (promise, name) {
+      return promise.then(function () { return new Promise(function (resolve, reject) {
+        var script = document.createElement('script');
+        script.src = '/assets/' + name + '.js?v=20261006-fix3';
+        script.onload = resolve; script.onerror = reject; document.head.appendChild(script);
+      }); });
+    }, Promise.resolve()).then(function () { return window.AthletonicGloveCatalog.load(); });
+  }
+
+  function renderRelated() {
+    var section = document.querySelector(".pdp-related");
+    if (!section) return;
+
+    var row = section.querySelector("[data-active-related-row], .product-row");
+    var addButton = document.querySelector("[data-add-to-cart]");
+    var title = (document.querySelector("[data-pdp-title]") || {}).textContent || "";
+    if (!row || !addButton) return;
+
+    section.hidden = true;
+    row.innerHTML = "";
+    var currentId = addButton.dataset.cartId || "";
+    fetch("../data/final/catalog.published.json", { cache: "no-store" })
+    var isEsRelated = /^es\b/i.test(document.documentElement.lang || "") || /^\/es(?:\/|$)/.test(window.location.pathname || "");
+    fetch("/data/final/catalog.published.json", { cache: "no-store" })
+      .then(function (response) { return response.ok ? response.json() : null; })
+      .then(async function (catalog) {
+        var rawProducts = catalog && Array.isArray(catalog.products) ? catalog.products : [];
+        var products = window.AthletonicBFCM ? window.AthletonicBFCM.applyToList(rawProducts) : rawProducts;
+        var current = products.find(function (product) { return product.id === currentId; }) || { name: title };
+        var currentType = productType(current);
+        var eligible = products.filter(function (product) {
+          return activeBrands.has(product.brand) && product.id !== currentId && product.url && product.image && Number(product.price_cents) > 0 && !(product.brand === 'Boon' && /key\s*(?:ring|chain)/i.test(product.name));
+        });
+        var sameType = eligible.filter(function (product) { return productType(product) === currentType; });
+        var picks = diversePicks(sameType.length ? sameType : eligible, 4);
+        if (!picks.length) return;
+        if (picks.some(function (p) { return /\bgloves?\b|bag\s*mitts?/i.test(p.name); })) {
+          await loadGloveRecommendations();
+          picks = window.AthletonicGloveCatalog.entries(picks);
+        }
+
+        row.innerHTML = picks.map(function (product) {
+          if (product._gloveModel) return window.AthletonicGloveCatalog.render(product);
+          var priceCents = Number(product.price_cents) || 0;
+          var compareCents = Number(product.compare_at_price_cents) || 0;
+          var price = (priceCents / 100).toFixed(2);
+          var url = ".." + product.url;
+          var rawUrl = String(product.public_product_url || product.url || "");
+          var url = rawUrl.charAt(0) === "/"
+            ? rawUrl.replace(/\.html$/i, "")
+            : "/product/" + encodeURIComponent(String(product.id || "").replace(/^official-/, "").replace(/^(raja|twins|fairtex|boon|topking|primo|yokkao)-\1-/, "$1-"));
+          var bSlug = String(product.brand_slug || product.brand || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+          var bHref = bSlug ? (isEsRelated ? "/es/" : "/") + bSlug : "";
+          var offer = compareCents > priceCents
+            ? '<s class="product-compare-price">$' + (compareCents / 100).toFixed(2) + '</s>'
+            : "";
+          var relPct = compareCents > priceCents ? Math.round(((compareCents - priceCents) / compareCents) * 100) : 0;
+          var offerBadge = compareCents > priceCents
+            ? '<span class="deal-pct">' + (relPct >= 1 ? '-' + relPct + '%' : 'Offer') + '</span>'
+            : "";
+          return '<article class="product-card">' +
+            '<a class="product-image" href="' + escapeHtml(url) + '"><img src="' + escapeHtml(product.image) + '" alt="' + escapeHtml(product.name) + '" loading="lazy" decoding="async" /></a>' +
+            '<div class="product-body"><span>' + escapeHtml(product.brand) + '</span>' +
+            '<div class="product-body"><span>' + (bHref ? '<a href="' + escapeHtml(bHref) + '" style="color:inherit;text-decoration:none;">' + escapeHtml(product.brand) + '</a>' : escapeHtml(product.brand)) + '</span>' +
+            '<h3><a class="product-card-link" href="' + escapeHtml(url) + '">' + escapeHtml(product.name) + '</a></h3>' +
+            '<p>' + escapeHtml(product.section_title || product.category_text || "Training gear") + '</p>' +
+            '<div class="product-price-line">' + offer + '<strong>$' + price + '</strong>' + offerBadge + '</div>' +
+            '<a class="add-cart-button product-options-button" href="' + escapeHtml(url) + '">View options</a></div></article>';
+        }).join("");
+        if (window.AthletonicGloveCatalog) window.AthletonicGloveCatalog.mount(row);
+        section.hidden = false;
+      })
+      .catch(function () { row.innerHTML = ""; });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", renderRelated);
+  } else {
+    renderRelated();
+  }
 })();
 
 /* ============================================================
@@ -1815,14 +4008,12 @@
   var formCounter = 0;
 
   var TRENDING = [
-    { label: "Whey protein",        q: "whey protein",   category: "protein"      },
-    { label: "Creatine monohydrate",q: "creatine",       category: "creatine"     },
-    { label: "Pre-workout",         q: "pre-workout",    category: "pre-workout"  },
-    { label: "Electrolytes",        q: "electrolytes",   category: "hydration"    },
-    { label: "Vitamins & minerals", q: "vitamins",       category: "vitamins"     },
-    { label: "Greens powder",       q: "greens powder",  category: "greens"       },
-    { label: "Protein bars",        q: "protein bars",   category: "bars-shakes"  },
-    { label: "Recovery tools",      q: "recovery",       category: "recovery"     },
+    { label: "Twins Special gloves", q: "Twins Special gloves", category: "all" },
+    { label: "Muay Thai shorts", q: "Muay Thai shorts", category: "all" },
+    { label: "Top King", q: "Top King", category: "all" },
+    { label: "Shin guards", q: "shin guards", category: "all" },
+    { label: "Thai pads", q: "Thai pads", category: "all" },
+    { label: "Heavy bags", q: "heavy bags", category: "all" },
   ];
 
   /* ── Path helpers ── */
@@ -1839,10 +4030,31 @@
     return /\/(product|pages)\//.test(window.location.pathname);
   }
   function baseHref() {
-    return isProductOrPages() ? "../" : "./";
+    return "/";
+  }
+  function publicProductSlug(id) {
+    return normalizeCatalogProductId(id)
+      .replace(/^official-/, "")
+      .replace(/^(raja|twins|fairtex|boon|topking|primo|yokkao)-\1-/, "$1-");
   }
   function productPdpHref(product) {
-    return baseHref() + "product/" + encodeURIComponent(product && product.id) + ".html";
+    if (/^(?:\/product\/(?:hayabusa|everlast|cleto-reyes|other-brands)\/[^/]+|\/venum\/[^/]+)$/.test(product && product.public_product_url || '')) return product.public_product_url;
+    if (product && typeof product.url === "string" && /^\/venum\/[^/]+$/.test(product.url)) return product.url;
+    var pub = String((product && product.public_product_url) || "").trim();
+    if (/^(?:\/product\/(?:hayabusa|everlast|cleto-reyes|other-brands|ufc|fairtex|twins-special|winning|rival-boxing)\/[^/]+|\/venum\/[^/]+|\/sports\/[a-z0-9-]+\/[a-z0-9-]+)$/.test(pub)) {
+      return pub;
+    }
+    var rawUrl = String((product && product.url) || "").trim();
+    if (/^(?:\/product\/(?:hayabusa|everlast|cleto-reyes|other-brands|ufc|fairtex|twins-special|winning|rival-boxing)\/[^/]+|\/venum\/[^/]+|\/sports\/[a-z0-9-]+\/[a-z0-9-]+)$/.test(rawUrl)) {
+      return rawUrl;
+    }
+    if (rawUrl.charAt(0) === "/" && rawUrl.indexOf("/product/") === 0) {
+      return rawUrl.replace(/\.html$/i, "");
+    }
+    return baseHref() + "product/" + encodeURIComponent(publicProductSlug(product && product.id));
+  }
+  function primaryProductHref(product) {
+    return productPdpHref(product);
   }
   function dataRoot() {
     return SCRIPT_ROOT || baseHref();
@@ -1855,7 +4067,9 @@
     return p === "/" || p === "" || p.endsWith("/index.html");
   }
   function isCatalogPage() {
-    return /\/pages\/catalog\.html$/.test(window.location.pathname);
+    return /(?:^|\/)(?:catalog|pages\/catalog(?:\.html)?)$/.test(
+      window.location.pathname
+    );
   }
 
   /* ── Catalog load (cached) ── */
@@ -1871,12 +4085,52 @@
   function loadCatalog() {
     if (_catalog) return Promise.resolve(_catalog);
     if (_catalogReq) return _catalogReq;
-    _catalogReq = fetch(catalogUrl())
-      .then(function (r) { return r.json(); })
-      .then(function (d) {
-        _catalog = (d.products || []).filter(function (product) {
+    _catalogReq = Promise.all([
+      catalogUrl(),
+      dataRoot() + "assets/boxing-shoes/commerce.json",
+      dataRoot() + "assets/venum-storefront/index.json",
+    ].map(function (url) {
+      return fetch(url).then(function (r) { if (!r.ok) throw new Error("Catalog HTTP " + r.status); return r.json(); }).catch(function (error) {
+        if (url.endsWith("assets/boxing-shoes/commerce.json") || url.endsWith("assets/venum-storefront/index.json")) return { products: [] };
+        throw error;
+      });
+    }))
+      .then(function (catalogs) {
+        var venumRaw = (catalogs[2] && catalogs[2].products) || [];
+        var venumProducts = venumRaw.map(function (listing) {
+          var minCents = Math.round(Number(listing.price_min_usd || 0) * 100);
+          var maxCents = Math.round(Number(listing.price_max_usd || listing.price_min_usd || 0) * 100);
+          var categoryLabel = String(listing.category || "Venum").trim();
+          return {
+            id: "venum-" + String(listing.id || ""),
+            external_product_id: String(listing.id || ""),
+            brand_slug: "venum",
+            brand: "Venum",
+            name: listing.title || "",
+            url: "/venum/" + listing.slug,
+            public_product_url: "/venum/" + listing.slug,
+            image: listing.image || "",
+            price_cents: minCents,
+            price_min_cents: minCents,
+            price_max_cents: maxCents,
+            currency: "USD",
+            available: true,
+            purchasable: true,
+            ready_for_sale: true,
+            has_variants: Number(listing.variant_count || 0) > 1,
+            requires_variant_selection: true,
+            section_id: "venum",
+            section_title: categoryLabel || "Venum",
+            search: [listing.title, "venum", categoryLabel, listing.category_key, listing.slug].filter(Boolean).join(" ").toLowerCase(),
+          };
+        }).filter(function (p) { return p.id !== "venum-" && p.price_cents > 0; });
+        var seen = new Set();
+        var mergedCatalog = [catalogs[0], catalogs[1], { products: venumProducts }].flatMap(function (d) { return (d && d.products) || []; }).filter(function (product) {
+          if (seen.has(product.id)) return false;
+          seen.add(product.id);
           return !isTemporarilyHiddenCatalogProduct(product);
         });
+        _catalog = window.AthletonicBFCM ? window.AthletonicBFCM.applyToList(mergedCatalog) : mergedCatalog;
         return _catalog;
       })
       .catch(function () { _catalog = []; return _catalog; });
@@ -1903,10 +4157,15 @@
         return r.json();
       }),
       loadCatalog(),
+      fetch(dataRoot() + "assets/imported-catalog/search-index.json")
+        .then(function (r) { return r.ok ? r.json() : { products: [] }; })
+        .catch(function () { return { products: [] }; }),
     ])
       .then(function (results) {
         var indexData = results[0] || {};
         var catalogProducts = Array.isArray(results[1]) ? results[1] : [];
+        var importedData = results[2] || {};
+        var importedProducts = Array.isArray(importedData.products) ? importedData.products : [];
         var catalogById = new Map(
           catalogProducts.map(function (product) {
             return [normalizeCatalogProductId(product && product.id), product];
@@ -1919,6 +4178,24 @@
         }).filter(function (product) {
           return !isTemporarilyHiddenCatalogProduct(product);
         });
+        var indexedIds = new Set(_searchIndex.map(function (product) { return normalizeCatalogProductId(product.id); }));
+        catalogProducts.forEach(function (product) {
+          var pid = normalizeCatalogProductId(product.id);
+          if ((product.section_id === "boxing-shoes" || product.section_id === "venum") && !indexedIds.has(pid)) {
+            indexedIds.add(pid);
+            _searchIndex.push(product);
+          }
+        });
+        importedProducts.forEach(function (product) {
+          var pid = normalizeCatalogProductId(product && product.id);
+          if (pid && !indexedIds.has(pid) && !isTemporarilyHiddenCatalogProduct(product)) {
+            indexedIds.add(pid);
+            _searchIndex.push(product);
+          }
+        });
+        if (window.AthletonicBFCM) {
+          _searchIndex = window.AthletonicBFCM.applyToList(_searchIndex);
+        }
         return _searchIndex;
       })
       .catch(function () {
@@ -1934,6 +4211,7 @@
 
   /* Friendly category labels for index records (which omit section_title). */
   var SECTION_LABELS = {
+    "boxing-shoes": "Boxing Shoes",
     protein: "Protein",
     creatine: "Creatine",
     "pre-workout": "Pre-workout",
@@ -1949,35 +4227,149 @@
     "training-gear": "Training gear",
   };
   var BRAND_LABEL_OVERRIDES = {
+    "47-brand": "'47 Brand",
+    "47_brand": "'47 Brand",
+    "47 brand": "'47 Brand",
+    "'47 brand": "'47 Brand",
+    "’47 brand": "'47 Brand",
+    adidas: "adidas",
+    alo_yoga: "Alo Yoga",
+    "alo-yoga": "Alo Yoga",
+    arcteryx: "Arc'teryx",
+    "arc'teryx": "Arc'teryx",
+    asics: "ASICS",
+    "athletic-propulsion-labs-apl": "Athletic Propulsion Labs (APL)",
+    "athletic propulsion labs (apl)": "Athletic Propulsion Labs (APL)",
+    apl: "Athletic Propulsion Labs (APL)",
     azteca_soccer: "Azteca Soccer",
+    "beavis-and-butthead": "Beavis and Butt-Head",
+    "beavis and butthead": "Beavis and Butt-Head",
     beekeepers_naturals: "Beekeeper's Naturals",
     black_magic_supps: "Black Magic Supps",
+    "cleto-reyes": "Cleto Reyes",
+    cleto_reyes: "Cleto Reyes",
     dose_and_co: "Dose & Co",
+    "dr-martens": "Dr. Martens",
+    "dr. martens": "Dr. Martens",
     fifa_store: "FIFA Store",
+    "fifa-store": "FIFA Store",
+    fit2run: "Fit2Run",
     football_town: "Football Town",
     fuji_sports: "Fuji Sports",
     golaco_kits: "Golaco Kits",
+    hoka: "HOKA",
     jshealth_vitamins: "JSHealth Vitamins",
+    "k-swiss": "K-Swiss",
+    "li-ning": "Li-Ning",
     love_wellness: "Love Wellness",
     magic_mind: "Magic Mind",
+    marine_layer: "Marine Layer",
     moon_juice: "Moon Juice",
     navitas_organics: "Navitas Organics",
     nested_naturals: "Nested Naturals",
     novos_labs: "Novos Labs",
     o_positiv: "O Positiv",
+    "on running": "On",
+    "on-running": "On",
+    on_running: "On",
+    oofos: "OOFOS",
     performance_lab: "Performance Lab",
+    "polo ralph lauren": "Ralph Lauren",
+    "polo-ralph-lauren": "Ralph Lauren",
     rae_wellness: "Rae Wellness",
     rdx_sports: "RDX Sports",
+    "rdx-sports": "RDX Sports",
     rival_boxing: "Rival Boxing",
+    "rival-boxing": "Rival Boxing",
     ryse_supplements: "RYSE Supplements",
     shock_doctor: "Shock Doctor",
     soccer_post: "Soccer Post",
     soccer_zone_usa: "Soccer Zone USA",
+    "soccer-zone-usa": "Soccer Zone USA",
     the_nue_co: "The Nue Co",
+    "topking": "Top King",
+    "top_king": "Top King",
+    "top-king": "Top King",
+    "trx": "TRX Training",
+    "trx-training": "TRX Training",
     tru_niagen: "Tru Niagen",
+    twins: "Twins Special",
     twins_special: "Twins Special",
+    "twins-special": "Twins Special",
+    ufc: "UFC",
     winged_wellness: "Winged Wellness",
   };
+  var BRAND_SLUG_OVERRIDES = {
+    "'47 brand": "47-brand",
+    "’47 brand": "47-brand",
+    "47 brand": "47-brand",
+    "47_brand": "47-brand",
+    "arc'teryx": "arcteryx",
+    "arc’teryx": "arcteryx",
+    "athletic propulsion labs (apl)": "athletic-propulsion-labs-apl",
+    "athletic propulsion labs": "athletic-propulsion-labs-apl",
+    apl: "athletic-propulsion-labs-apl",
+    "beavis and butt-head": "beavis-and-butthead",
+    "beavis and butthead": "beavis-and-butthead",
+    "dr. martens": "dr-martens",
+    "k-swiss": "k-swiss",
+    "li-ning": "li-ning",
+    "on running": "on",
+    "on-running": "on",
+    "on_running": "on",
+    "on-running-shoes": "on",
+    "polo ralph lauren": "ralph-lauren",
+    "polo-ralph-lauren": "ralph-lauren",
+    "polo_ralph_lauren": "ralph-lauren",
+    topking: "top-king",
+    top_king: "top-king",
+    trx: "trx-training",
+    twins: "twins-special",
+    twins_special: "twins-special",
+  };
+  var _brandRegistryEntries = null;
+  var _brandRegistryPromise = null;
+  function loadBrandRegistry() {
+    if (_brandRegistryEntries) return Promise.resolve(_brandRegistryEntries);
+    if (_brandRegistryPromise) return _brandRegistryPromise;
+    _brandRegistryPromise = fetch((SCRIPT_ROOT || "/") + "data/public/brand-registry.json")
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (data) {
+        _brandRegistryEntries = (data && Array.isArray(data.brands)) ? data.brands : [];
+        return _brandRegistryEntries;
+      })
+      .catch(function () {
+        _brandRegistryEntries = [];
+        return _brandRegistryEntries;
+      });
+    return _brandRegistryPromise;
+  }
+  function isEsStorefront() {
+    return /^es\b/i.test(document.documentElement.lang || "") || /^\/es(?:\/|$)/.test(window.location.pathname || "");
+  }
+  function canonicalBrandSlug(productOrBrand) {
+    if (productOrBrand && typeof productOrBrand === "object") {
+      if (productOrBrand.brand_store_url && /^\/[a-z0-9-]+$/.test(productOrBrand.brand_store_url)) {
+        return productOrBrand.brand_store_url.slice(1);
+      }
+    }
+    var raw = typeof productOrBrand === "string"
+      ? productOrBrand
+      : (productOrBrand && (productOrBrand.brand_slug || productOrBrand.brand)) || "";
+    var key = String(raw || "").trim().toLowerCase();
+    if (!key || key === "athletonic" || key === "other-brands" || key === "other brands") return "";
+    if (BRAND_SLUG_OVERRIDES[key]) return BRAND_SLUG_OVERRIDES[key];
+    return key
+      .replace(/['’]/g, "")
+      .replace(/&/g, " and ")
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+  }
+  function canonicalBrandHref(productOrBrand) {
+    var slug = canonicalBrandSlug(productOrBrand);
+    if (!slug) return "";
+    return (isEsStorefront() ? "/es/" : "/") + slug;
+  }
   function normalizeCatalogProductId(value) {
     var raw = String(value || "").trim();
     return raw ? String(raw.split("::")[0] || "").trim() : "";
@@ -2106,14 +4498,46 @@
       scope.querySelectorAll(selector).forEach(function (node) {
         var clean = displayBrand(node.textContent);
         if (clean) node.textContent = clean;
+        var existingLink = node.querySelector("a");
+        var rawText = existingLink ? existingLink.textContent : node.textContent;
+        var clean = displayBrand(rawText);
+        if (!clean) return;
+        if (selector === ".sdd-brand") {
+          node.textContent = clean;
+          return;
+        }
+        var href = canonicalBrandHref(rawText);
+        if (existingLink) {
+          existingLink.textContent = clean;
+          if (href) existingLink.setAttribute("href", href);
+        } else if (href) {
+          node.innerHTML = '<a href="' + esc(href) + '" style="color:inherit;text-decoration:none;">' + esc(clean) + '</a>';
+        } else {
+          node.textContent = clean;
+        }
       });
     });
     scope.querySelectorAll("dt").forEach(function (dt) {
       if (String(dt.textContent || "").trim().toLowerCase() !== "brand") return;
+      var labelText = String(dt.textContent || "").trim().toLowerCase();
+      if (labelText !== "brand" && labelText !== "marca") return;
       var dd = dt.nextElementSibling;
       if (!dd) return;
       var clean = displayBrand(dd.textContent);
       if (clean) dd.textContent = clean;
+      var existingLink = dd.querySelector("a");
+      var rawText = existingLink ? existingLink.textContent : dd.textContent;
+      var clean = displayBrand(rawText);
+      if (!clean) return;
+      var href = canonicalBrandHref(rawText);
+      if (existingLink) {
+        existingLink.textContent = clean;
+        if (href) existingLink.setAttribute("href", href);
+      } else if (href) {
+        dd.innerHTML = '<a href="' + esc(href) + '" style="color:inherit;text-decoration:none;">' + esc(clean) + '</a>';
+      } else {
+        dd.textContent = clean;
+      }
     });
     scope.querySelectorAll("[data-cart-brand]").forEach(function (node) {
       var clean = displayBrand(node.getAttribute("data-cart-brand"));
@@ -2122,6 +4546,9 @@
     if (document.title) {
       Object.keys(BRAND_LABEL_OVERRIDES).forEach(function (slug) {
         document.title = document.title.replace(new RegExp(slug, "gi"), BRAND_LABEL_OVERRIDES[slug]);
+        if (slug.indexOf("_") !== -1) {
+          document.title = document.title.replace(new RegExp(slug, "gi"), BRAND_LABEL_OVERRIDES[slug]);
+        }
       });
     }
   }
@@ -2149,6 +4576,73 @@
     } catch (e) { /* older engines without String.normalize */ }
     return text.replace(/[^a-z0-9]+/g, " ").trim();
   }
+  function catalogOptionValuesText(values) {
+    return Array.isArray(values)
+      ? values
+          .map(function (entry) {
+            return entry && (entry.value || entry.selected_value || entry.label || "");
+          })
+          .filter(Boolean)
+          .join(" ")
+      : "";
+  }
+  function catalogProductUrlSlug(value) {
+    var raw = String(value || "").trim();
+    if (!raw) return "";
+    var clean = raw.split("?")[0].split("#")[0];
+    var slug = clean.split("/").pop() || "";
+    return slug.replace(/\.html?$/i, "");
+  }
+  function uniqueCatalogSearchValues(values) {
+    var seen = {};
+    var out = [];
+    values.forEach(function (value) {
+      var normalized = normalizeSearchText(value);
+      if (!normalized || seen[normalized]) return;
+      seen[normalized] = true;
+      out.push(normalized);
+    });
+    return out;
+  }
+  function productSearchMeta(p) {
+    if (!p._athSearchMeta) {
+      var variantTerms = [];
+      catalogVariantRecords(p).forEach(function (variant) {
+        variantTerms.push(
+          variant && variant.variant_id,
+          variant && variant.sku,
+          variant && variant.title,
+          catalogOptionValuesText(variant && variant.option_values),
+          catalogOptionValuesText(
+            variant && variant.selected_options
+              ? Object.keys(variant.selected_options).map(function (name) {
+                  return { name: name, value: variant.selected_options[name] };
+                })
+              : []
+          )
+        );
+      });
+      var identifiers = uniqueCatalogSearchValues([
+        p.id,
+        p.external_product_id,
+        p.sku,
+        p.default_variant_id,
+        p.url,
+        catalogProductUrlSlug(p.url),
+      ].concat(variantTerms));
+      p._athSearchMeta = {
+        name: normalizeSearchText(p.name),
+        brand: normalizeSearchText(p.brand || p.brand_slug),
+        nameWords: normalizeSearchText(p.name).split(" ").filter(Boolean),
+        brandWords: normalizeSearchText(p.brand || p.brand_slug).split(" ").filter(Boolean),
+        identifiers: identifiers,
+        identifierCompacts: identifiers.map(function (value) {
+          return value.replace(/ /g, "");
+        }),
+      };
+    }
+    return p._athSearchMeta;
+  }
   function queryTokens(q) {
     var seen = {};
     return normalizeSearchText(q)
@@ -2166,7 +4660,7 @@
   function productSearchBlobs(p) {
     if (!p._athSearchBlobs) {
       var meta = productSearchMeta(p);
-      var text = uniqueNormalizedSearchValues([
+      var text = uniqueCatalogSearchValues([
         p.search,
         p.name,
         p.brand,
@@ -2334,7 +4828,7 @@
   function searchProducts(products, q, category) {
     var lq = q.toLowerCase();
     var res = products.filter(function (p) {
-      if (!productHasDisplayPrice(p)) return false;
+      if (!productHasDisplayPrice(p) && p.section_id !== "boxing-shoes") return false;
       if (category && category !== "all" && p.section_id !== category) return false;
       if (!lq) return true;
       return (
@@ -2356,7 +4850,7 @@
     var lq = normalizeSearchText(q);
     var tokens = queryTokens(lq);
     var base = products.filter(function (p) {
-      if (!productHasDisplayPrice(p)) return false;
+      if (!productHasDisplayPrice(p) && p.section_id !== "boxing-shoes") return false;
       if (category && category !== "all" && p.section_id !== category) return false;
       return true;
     });
@@ -2396,6 +4890,7 @@
      Marketplace records point at generated PDPs. Official/external URLs remain
      reference data unless a record is explicitly marked external-only. */
   function catalogCardHtml(p) {
+    if (p._gloveModel && window.AthletonicGloveCatalog) return window.AthletonicGloveCatalog.render(p);
     var href = primaryProductHref(p);
     var directVariant = directCatalogVariantData(p);
     var price = directVariant && directVariant.price > 0
@@ -2436,9 +4931,11 @@
           '" aria-label="View ' + esc(p.name || "product") +
         '">View product</a>'
       : mustChooseOptions
-        ? '<a class="add-cart-button product-options-button" href="' + esc(href) +
-            '" aria-label="View options for ' + esc(p.name || "product") +
-        '">Choose options</a>'
+        ? '<button class="add-cart-button" type="button" data-quick-add' +
+            ' data-product-id="' + esc(p.id) + '"' +
+            ' data-product-href="' + esc(href) + '"' +
+            ' aria-label="Choose options and add ' + esc(p.name || "product") +
+        ' to cart">Add to cart</button>'
         : '<button class="add-cart-button" type="button" data-add-to-cart' +
             ' data-cart-id="' + esc(p.id) + '"' +
             ' data-cart-product-id="' + esc(p.id) + '"' +
@@ -2463,11 +4960,12 @@
         '</a>' +
         '<div class="product-body">' +
           '<span>' + esc(brandLabel || p.brand || "") + '</span>' +
+          '<span>' + (canonicalBrandHref(p) ? '<a href="' + esc(canonicalBrandHref(p)) + '" style="color:inherit;text-decoration:none;">' + esc(brandLabel || p.brand || "") + '</a>' : esc(brandLabel || p.brand || "")) + '</span>' +
           '<h3><a class="product-card-link" href="' + esc(href) + '">' +
             esc(p.name || "") + '</a></h3>' +
           '<p>' + esc(label) + '</p>' +
           '<div class="product-price-line">' +
-            '<strong>$' + esc(priceStr) + '</strong>' +
+            '<strong>' + (purchasable ? '$' + esc(priceStr) : 'Ask for price') + '</strong>' +
             (compare ? '<span>$' + compare.toFixed(2) + '</span>' : "") +
           '</div>' +
           dealNote +
@@ -2496,7 +4994,7 @@
      default browse view when there is no active query/category. Results are
      paginated (PAGE_SIZE per chunk) with a "Load more" button so a large match
      set never injects thousands of nodes at once. */
-  var CATALOG_PAGE_SIZE = 1200;
+  var CATALOG_PAGE_SIZE = 48;
   var _catalogBaseMatches = [];
   var _catalogMatches = [];
   var _catalogShown = 0;
@@ -2524,6 +5022,7 @@
       _catalogShown + CATALOG_PAGE_SIZE
     );
     resultsEl.insertAdjacentHTML("beforeend", next.map(catalogCardHtml).join(""));
+    if (window.AthletonicGloveCatalog) window.AthletonicGloveCatalog.mount(resultsEl, [_catalogLastQuery, catalogFilterState().color].filter(Boolean).join(' '));
     _catalogShown += next.length;
     normalizeVisibleBrandLabels(resultsEl);
     window.requestAnimationFrame(function () {
@@ -2556,7 +5055,8 @@
   }
 
   function catalogFacetValues(p, key) {
-    var values = Array.isArray(p && p[key]) ? p[key] : [];
+    var fallback = key === "available_sizes" ? "sizes" : key === "available_colors" ? "colors" : key;
+    var values = Array.isArray(p && p[key]) ? p[key] : Array.isArray(p && p[fallback]) ? p[fallback] : [];
     return values.map(cleanFacetValue).filter(Boolean);
   }
 
@@ -2643,6 +5143,16 @@
   }
 
   function renderCatalogFilteredResults() {
+    if (window.AthletonicGloveCatalog && !renderCatalogFilteredResults.glovesLoaded) {
+      if (!renderCatalogFilteredResults.glovesLoading) {
+        renderCatalogFilteredResults.glovesLoading = true;
+        window.AthletonicGloveCatalog.load().catch(function () {}).then(function () {
+          renderCatalogFilteredResults.glovesLoaded = true;
+          renderCatalogFilteredResults();
+        });
+      }
+      return;
+    }
     var resultsEl = document.querySelector("[data-catalog-results]");
     if (!resultsEl) return;
     var statusEl = document.querySelector(".search-status");
@@ -2650,6 +5160,9 @@
     var activeCategoryLabel = categoryLabel(_catalogLastCategory);
     var matches = _catalogBaseMatches.filter(function (p) {
       return productMatchesCatalogFilters(p, filters);
+    });
+    if (window.AthletonicGloveCatalog) matches = window.AthletonicGloveCatalog.entries(matches).filter(function (p) {
+      return !p._gloveModel || Boolean(window.AthletonicGloveModels.select(p._gloveModel, _catalogLastQuery));
     });
     _catalogMatches = sortCatalogMatches(matches.slice(), filters.sort);
     _catalogShown = 0;
@@ -2706,7 +5219,7 @@
   function fetchCatalogSearchResults(q, category) {
     var trimmed = String(q || "").trim();
     if (!trimmed) return Promise.resolve([]);
-    var pageSize = 50;
+    var pageSize = 1000;
     return fetchCatalogSearchPage(trimmed, category, pageSize, 0).then(function (firstPage) {
       var total = Number(firstPage.total || 0);
       var products = Array.isArray(firstPage.products) ? firstPage.products.slice() : [];
@@ -2810,12 +5323,112 @@
       if (anchor) anchor.scrollIntoView({ behavior: "smooth" });
     } else {
       /* Everywhere else: go to the real catalog results page with the query. */
-      var url = baseHref() + "pages/catalog.html?q=" + encodeURIComponent(q);
+      var url = "/catalog?q=" + encodeURIComponent(q);
+      var url = (isEsStorefront() ? "/es/catalog?q=" : "/catalog?q=") + encodeURIComponent(q);
       if (category && category !== "all") {
         url += "&category=" + encodeURIComponent(category);
       }
       window.location.href = url;
     }
+  }
+
+  /* ── Mount newly imported apparel shelves on /training-apparel ── */
+  function mountImportedApparelShelves() {
+    var sectionsContainer = document.querySelector(".listing-sections");
+    if (!sectionsContainer || sectionsContainer.getAttribute("data-imported-apparel-mounted")) return;
+    sectionsContainer.setAttribute("data-imported-apparel-mounted", "true");
+
+    fetch(dataRoot() + "assets/imported-catalog/search-index.json")
+      .then(function (r) { return r.ok ? r.json() : { products: [] }; })
+      .then(function (data) {
+        var rawProducts = Array.isArray(data && data.products) ? data.products : [];
+        var products = window.AthletonicBFCM ? window.AthletonicBFCM.applyToList(rawProducts) : rawProducts;
+        var apparel = products.filter(function (p) { return p && p.section_id === "apparel"; });
+        if (!apparel.length) return;
+
+        var aloItems = apparel.filter(function (p) { return p.brand_slug === "alo_yoga"; });
+        var mlItems = apparel.filter(function (p) { return p.brand_slug === "marine_layer"; });
+
+        var quickLinks = document.querySelector(".listing-quick-links");
+        if (quickLinks) {
+          if (aloItems.length && !quickLinks.querySelector('a[href="#alo-yoga-apparel"]')) {
+            var a1 = document.createElement("a");
+            a1.href = "#alo-yoga-apparel";
+            a1.textContent = "Alo Yoga (" + aloItems.length + ")";
+            quickLinks.appendChild(a1);
+          }
+          if (mlItems.length && !quickLinks.querySelector('a[href="#marine-layer-apparel"]')) {
+            var a2 = document.createElement("a");
+            a2.href = "#marine-layer-apparel";
+            a2.textContent = "Marine Layer (" + mlItems.length + ")";
+            quickLinks.appendChild(a2);
+          }
+        }
+
+        function createBrandShelf(id, eyebrow, title, subtitle, items) {
+          if (!items.length) return;
+          var sec = document.createElement("section");
+          sec.className = "market-section listing-section";
+          sec.id = id;
+          var initialChunk = items.slice(0, 24);
+          sec.innerHTML =
+            '<div class="section-title">' +
+              '<div><p class="eyebrow">' + esc(eyebrow) + '</p><h2>' + esc(title) + '</h2></div>' +
+              '<p>' + esc(subtitle) + ' (' + items.length + ' products)</p>' +
+            '</div>' +
+            '<div class="product-row" data-listing-shelf-grid>' +
+              initialChunk.map(catalogCardHtml).join("") +
+            '</div>';
+          var grid = sec.querySelector("[data-listing-shelf-grid]");
+          var shown = initialChunk.length;
+          if (items.length > shown) {
+            var moreWrap = document.createElement("div");
+            moreWrap.className = "listing-load-more-wrap";
+            moreWrap.style.marginTop = "1.25rem";
+            var moreBtn = document.createElement("button");
+            moreBtn.type = "button";
+            moreBtn.className = "catalog-load-more";
+            moreBtn.textContent = "Show more " + title + " (" + (items.length - shown) + " remaining)";
+            moreBtn.addEventListener("click", function () {
+              var next = items.slice(shown, shown + 48);
+              grid.insertAdjacentHTML("beforeend", next.map(catalogCardHtml).join(""));
+              shown += next.length;
+              if (shown >= items.length) {
+                moreWrap.hidden = true;
+              } else {
+                moreBtn.textContent = "Show more " + title + " (" + (items.length - shown) + " remaining)";
+              }
+            });
+            moreWrap.appendChild(moreBtn);
+            sec.appendChild(moreWrap);
+          }
+          sectionsContainer.insertBefore(sec, sectionsContainer.firstChild);
+        }
+
+        createBrandShelf(
+          "marine-layer-apparel",
+          "Apparel · Official USA MSRP",
+          "Marine Layer Apparel",
+          "Men's & women's tees, shirts, pullovers, shorts, pants, and active layers",
+          mlItems
+        );
+        createBrandShelf(
+          "alo-yoga-apparel",
+          "Activewear · Official USA MSRP",
+          "Alo Yoga Apparel",
+          "Studio-to-street leggings, bras, tops, shorts, hoodies, jackets, and menswear",
+          aloItems
+        );
+
+        var countEl = document.querySelector("[data-listing-count]");
+        if (countEl) {
+          var baseTotal = Number(countEl.getAttribute("data-listing-total") || 0);
+          var newTotal = baseTotal + aloItems.length + mlItems.length;
+          countEl.setAttribute("data-listing-total", String(newTotal));
+          countEl.textContent = newTotal + " products in this collection";
+        }
+      })
+      .catch(function () {});
   }
 
   /* ── Initialize the catalog results page from the URL query string ── */
@@ -2837,6 +5450,9 @@
         var pageParams = new URLSearchParams(window.location.search);
         renderCatalogPage(pageParams.get("q") || "", pageCategory);
       }
+      if (/(?:^|\/)(?:training-apparel|pages\/training-apparel(?:\.html)?)$/.test(window.location.pathname)) {
+        mountImportedApparelShelves();
+      }
       return;
     }
     var params   = new URLSearchParams(window.location.search);
@@ -2857,21 +5473,34 @@
     var qInput    = form.querySelector("input[name='q']");
     if (!qInput) return;
     var catSelect = form.querySelector("select[name='category']");
+    if (catSelect && !catSelect.querySelector('option[value="boxing-shoes"]')) {
+      var shoeCategory = document.createElement("option");
+      shoeCategory.value = "boxing-shoes";
+      shoeCategory.textContent = "Boxing Shoes";
+      catSelect.appendChild(shoeCategory);
+    }
 
-    /* Wrap the form in a positioned container so the dropdown sits relative to it */
-    var wrapper = document.createElement("div");
-    wrapper.className = "search-wrapper";
-    form.parentNode.insertBefore(wrapper, form);
-    wrapper.appendChild(form);
+    /* Reuse an existing .search-wrapper and .search-dropdown when present in static HTML */
+    var wrapper = form.closest(".search-wrapper");
+    if (!wrapper) {
+      wrapper = document.createElement("div");
+      wrapper.className = "search-wrapper";
+      form.parentNode.insertBefore(wrapper, form);
+      wrapper.appendChild(form);
+    }
 
-    /* Dropdown shell */
-    var dropdown = document.createElement("div");
-    dropdown.className = "search-dropdown";
-    dropdown.id = "search-suggestions-" + (++formCounter);
-    dropdown.setAttribute("role", "listbox");
-    dropdown.setAttribute("aria-label", "Search suggestions");
-    dropdown.hidden = true;
-    wrapper.appendChild(dropdown);
+    var dropdown = wrapper.querySelector(":scope > .search-dropdown");
+    if (!dropdown) {
+      dropdown = document.createElement("div");
+      dropdown.className = "search-dropdown";
+      dropdown.id = "search-suggestions-" + (++formCounter);
+      dropdown.setAttribute("role", "listbox");
+      dropdown.setAttribute("aria-label", "Search suggestions");
+      dropdown.hidden = true;
+      wrapper.appendChild(dropdown);
+    } else if (!dropdown.id) {
+      dropdown.id = "search-suggestions-" + (++formCounter);
+    }
 
     /* Accessibility: connect input → listbox */
     qInput.setAttribute("role", "combobox");
@@ -2951,21 +5580,84 @@
     }
 
     /* ── Render: results ── */
+    function matchingBrandStores(q, products) {
+      var nq = normalizeSearchText(q);
+      if (!nq) return [];
+      var matches = [];
+      var seen = new Set();
+      if (_brandRegistryEntries && _brandRegistryEntries.length) {
+        _brandRegistryEntries.forEach(function (b) {
+          var bNorm = normalizeSearchText(b.name + " " + b.slug);
+          if (bNorm.indexOf(nq) !== -1 || nq.indexOf(normalizeSearchText(b.name)) !== -1) {
+            if (!seen.has(b.slug)) {
+              seen.add(b.slug);
+              matches.push({
+                slug: b.slug,
+                name: b.name,
+                count: b.count || b.product_count,
+                href: (isEsStorefront() ? "/es/" : "/") + b.slug,
+              });
+            }
+          }
+        });
+      }
+      products.forEach(function (p) {
+        var bLabel = displayBrand(p);
+        var bSlug = canonicalBrandSlug(p);
+        if (!bSlug || seen.has(bSlug)) return;
+        var bNorm = normalizeSearchText(bLabel + " " + bSlug);
+        if (bNorm.indexOf(nq) !== -1 || nq.indexOf(normalizeSearchText(bLabel)) !== -1) {
+          seen.add(bSlug);
+          matches.push({
+            slug: bSlug,
+            name: bLabel,
+            count: 0,
+            href: (isEsStorefront() ? "/es/" : "/") + bSlug,
+          });
+        }
+      });
+      return matches.slice(0, 3);
+    }
+
     function renderResults(q, products) {
+      products = products.filter(function (p) { return !(p.brand === 'Boon' && /key\s*(?:chain|ring)/i.test(p.name)); });
       var html = "";
+      var brandStores = matchingBrandStores(q, products);
+      if (brandStores.length) {
+        html += '<div class="sdd-section sdd-brand-stores"><div class="sdd-label">' + (isEsStorefront() ? 'Tiendas Oficiales de Marca' : 'Official Brand Stores') + '</div><ul>';
+        brandStores.forEach(function (b) {
+          html += '<li role="option" aria-selected="false" class="sdd-item sdd-item--product" data-href="' + esc(b.href) + '">'
+                + '<div class="sdd-item-body">'
+                + '<span class="sdd-brand">' + (isEsStorefront() ? 'Tienda Oficial' : 'Official Brand Store') + '</span>'
+                + '<span class="sdd-name">' + highlight(b.name, q) + (b.count ? ' (' + Number(b.count).toLocaleString("en-US") + ')' : '') + '</span>'
+                + '</div>'
+                + '<span class="sdd-price">' + (isEsStorefront() ? 'Ver marca →' : 'Shop brand →') + '</span>'
+                + '</li>';
+        });
+        html += '</ul></div>';
+      }
 
       if (products.length) {
         html += '<ul class="sdd-results">';
         products.forEach(function (p) {
           var href = primaryProductHref(p);
           var brandLabel = displayBrand(p);
+          var hasPrice = productHasDisplayPrice(p);
+          var pCents = Number(p.price_cents || 0);
+          var cCents = Number(p.compare_at_price_cents || 0);
+          var sddPct = hasPrice && cCents > pCents ? Math.round(((cCents - pCents) / cCents) * 100) : 0;
+          var sddPriceHtml = !hasPrice
+            ? 'Ask for price'
+            : (cCents > pCents
+              ? '<s style="opacity:0.6;font-weight:400;margin-right:4px;">' + fmtPrice(cCents) + '</s>' + fmtPrice(pCents) + (sddPct >= 1 ? ' <span class="deal-pct" style="margin-left:4px;">-' + sddPct + '%</span>' : '')
+              : fmtPrice(pCents));
           html += '<li role="option" aria-selected="false" class="sdd-item sdd-item--product" data-href="' + esc(href) + '">'
                 + '<img class="sdd-thumb" src="' + esc(p.image) + '" alt="" width="44" height="44" loading="lazy" decoding="async">'
                 + '<div class="sdd-item-body">'
                 + '<span class="sdd-brand">' + esc(brandLabel || p.brand) + '</span>'
                 + '<span class="sdd-name">'  + highlight(p.name, q) + '</span>'
                 + '</div>'
-                + '<span class="sdd-price">' + fmtPrice(p.price_cents) + '</span>'
+                + '<span class="sdd-price">' + sddPriceHtml + '</span>'
                 + '</li>';
         });
         html += '</ul>';
@@ -3140,15 +5832,12 @@
           if (activeIdx >= 0 && items[activeIdx]) {
             e.preventDefault();
             items[activeIdx].dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
-          } else if (!isHome()) {
+          } else {
             var q = qInput.value.trim();
-            if (q) {
-              e.preventDefault();
-              navigateTo(q, getCategory());
-              closeDD();
-            }
+            e.preventDefault();
+            navigateTo(q, getCategory());
+            closeDD();
           }
-          /* On home page with no selection: let form submit naturally (cart.js handles it) */
           break;
 
         case "Escape":
@@ -3165,10 +5854,11 @@
 
     /* ── Focus opens dropdown ── */
     qInput.addEventListener("focus", function () {
+      loadBrandRegistry();
       /* Warm the full index only where it is actually needed (catalog results
          page, or when the search API is unavailable); the dropdown itself is
          served by /api/catalog/search. */
-      if (isCatalogPage() || _searchApiBroken) loadSearchIndex();
+      if (_searchApiBroken) loadSearchIndex();
       if (qInput.value.trim()) {
         runSearch(qInput.value.trim());
       } else {
@@ -3194,20 +5884,20 @@
 
     /* ── Form submit ── */
     form.addEventListener("submit", function (e) {
+      e.preventDefault();
       var q = qInput.value.trim();
       var category = getCategory();
       pushRecent(q);
       closeDD();
       if (isCatalogPage()) {
         /* Own the catalog page: render from JSON in place, no reload. */
-        e.preventDefault();
         updateCatalogUrl(q, category);
         renderCatalogPage(q, category);
         var statusEl = document.querySelector(".search-status");
         if (statusEl) statusEl.scrollIntoView({ block: "start", behavior: "smooth" });
+      } else {
+        navigateTo(q, category);
       }
-      /* Other pages: the cart module's submit handler navigates to the catalog
-         page with the query string. */
     });
 
     /* ── Click outside closes dropdown ── */
@@ -3215,11 +5905,7 @@
       if (!wrapper.contains(e.target)) closeDD();
     });
 
-    /* Preload silently so the first interaction feels instant: both the
-       dropdown and the results page use the full search index (also warmed
-       on input focus above). */
-    loadCatalog();
-    if (isCatalogPage()) loadSearchIndex();
+    // Search is served by the complete server index; static catalogs load only as a fallback.
   }
 
   /* ── Bootstrap ── */
@@ -3261,7 +5947,7 @@
        ReferenceError that aborts the rest of this init. */
     var cartApi = window.AthletonicCart || {};
     if (typeof cartApi.refreshVisibleCatalogCards === "function") cartApi.refreshVisibleCatalogCards();
-    if (typeof cartApi.refreshPdpFromLiveCatalog === "function") cartApi.refreshPdpFromLiveCatalog();
+    if (typeof cartApi.initEmptyInlinePdpController === "function") cartApi.initEmptyInlinePdpController();
     normalizeVisibleBrandLabels(document);
   }
 
@@ -3270,6 +5956,183 @@
   } else {
     init();
   }
+})();
+
+/* PDP size chips mirror the existing select and dispatch its normal change
+   event. Variant availability and pricing remain owned by the cart module. */
+(function () {
+  "use strict";
+
+  function enhanceSizeSelect(select) {
+    if (!select || select.dataset.chipsReady === "true") return;
+    var addBtn = document.querySelector("[data-pdp-add-button]");
+    var pid = String((addBtn && (addBtn.dataset.cartProductId || addBtn.dataset.cartId)) || "").trim().toLowerCase();
+    if (/^official-(twins|fairtex|topking|boon|primo|windy|venum|raja)/i.test(pid)) {
+      var placeholderOpt = select.querySelector('option[value=""]');
+      if (placeholderOpt) placeholderOpt.remove();
+      return;
+    }
+    var wrapper = select.closest(".pdp-variant");
+    var variantName = String(select.dataset.variantName || (wrapper && wrapper.textContent) || "").toLowerCase();
+    if (!wrapper || variantName.indexOf("size") === -1) return;
+
+    var options = Array.from(select.options).filter(function (option) {
+      return option.value && !option.hidden;
+    });
+    if (options.length < 2) return;
+
+    var chips = document.createElement("div");
+    chips.className = "pdp-option-chips";
+    chips.setAttribute("role", "group");
+    chips.setAttribute("aria-label", "Choose size");
+    options.forEach(function (option) {
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "pdp-option-chip";
+      button.dataset.value = option.value;
+      button.textContent = option.textContent.trim();
+      button.disabled = option.disabled;
+      button.addEventListener("click", function () {
+        select.value = option.value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+        sync();
+      });
+      chips.appendChild(button);
+    });
+
+    function sync() {
+      Array.from(chips.children).forEach(function (button) {
+        var selected = button.dataset.value === select.value;
+        button.classList.toggle("is-selected", selected);
+        button.setAttribute("aria-pressed", String(selected));
+      });
+    }
+
+    select.dataset.chipsReady = "true";
+    select.classList.add("pdp-variant-select-with-chips");
+    select.insertAdjacentElement("afterend", chips);
+    select.addEventListener("change", sync);
+    sync();
+  }
+
+  function init() {
+    document.querySelectorAll(".pdp-variant select[data-pdp-variant]").forEach(enhanceSizeSelect);
+    enhanceGloveModelColorSwitcher();
+  }
+
+  function enhanceGloveModelColorSwitcher() {
+    var addBtn = document.querySelector("[data-pdp-add-button]");
+    var variantsBox = document.querySelector("[data-pdp-variants]");
+    if (!addBtn || !variantsBox) return;
+    if (variantsBox.querySelector("[data-pdp-glove-colors]") || variantsBox.querySelector('select[data-variant-name*="Color" i]')) return;
+    var productId = String(addBtn.dataset.cartProductId || addBtn.dataset.cartId || "").trim().toLowerCase();
+    if (!productId || !/^official-(twins|fairtex|topking|boon|primo|windy|venum|raja)/.test(productId)) return;
+
+    fetch("/data/glove-models.all-display.json")
+      .then(function (r) { return r.ok ? r.json() : []; })
+      .then(function (rawModels) {
+        if (!Array.isArray(rawModels)) return;
+        var models = window.AthletonicBFCM ? window.AthletonicBFCM.applyToList(rawModels) : rawModels;
+        var matchedModel = null;
+        var matchedChoiceIndex = 0;
+        for (var i = 0; i < models.length; i++) {
+          var m = models[i];
+          if (!m || !Array.isArray(m.choices) || m.choices.length < 2) continue;
+          for (var c = 0; c < m.choices.length; c++) {
+            var choice = m.choices[c];
+            var found = (choice.variants || []).some(function (v) {
+              return String(v.product_id || "").trim().toLowerCase() === productId;
+            });
+            if (found) {
+              matchedModel = m;
+              matchedChoiceIndex = c;
+              break;
+            }
+          }
+          if (matchedModel) break;
+        }
+        if (!matchedModel || variantsBox.querySelector("[data-pdp-glove-colors]")) return;
+
+        var activeChoice = matchedModel.choices[matchedChoiceIndex] || matchedModel.choices[0];
+        var wrapper = document.createElement("label");
+        wrapper.className = "pdp-variant pdp-glove-color-picker";
+        wrapper.setAttribute("data-pdp-glove-colors", "");
+
+        var label = document.createElement("span");
+        label.className = "pdp-variant-label";
+        label.textContent = "Color";
+        wrapper.appendChild(label);
+
+        var colorSelect = document.createElement("select");
+        colorSelect.setAttribute("aria-label", "Choose color");
+        matchedModel.choices.forEach(function (choice, idx) {
+          var v0 = (choice.variants || [])[0];
+          if (!v0 || !v0.url) return;
+          var opt = document.createElement("option");
+          opt.value = String(idx);
+          opt.selected = idx === matchedChoiceIndex;
+          opt.textContent = choice.color || ("Color " + (idx + 1));
+          colorSelect.appendChild(opt);
+        });
+        colorSelect.addEventListener("change", function () {
+          var nextIdx = Number(colorSelect.value);
+          if (nextIdx === matchedChoiceIndex) return;
+          var choice = matchedModel.choices[nextIdx];
+          if (!choice) return;
+          var v0 = (choice.variants || [])[0];
+          if (!v0 || !v0.url) return;
+          var sizeSelect = variantsBox.querySelector('select[data-pdp-variant]');
+          var currentSize = sizeSelect ? String(sizeSelect.value || "").trim().toLowerCase() : "";
+          var targetVariant = (choice.variants || []).find(function (v) {
+            return String(v.size || "").trim().toLowerCase() === currentSize && v.available !== false;
+          }) || (choice.variants || []).find(function (v) { return v.available !== false; }) || v0;
+          var targetUrl = new URL(targetVariant.url || v0.url, window.location.origin);
+          targetUrl.pathname = targetUrl.pathname.replace(/\.html$/i, "");
+          if (targetVariant && targetVariant.variant_id) {
+            targetUrl.searchParams.set("variant", targetVariant.variant_id);
+          }
+          window.location.href = targetUrl.pathname + targetUrl.search;
+        });
+
+        wrapper.appendChild(colorSelect);
+        variantsBox.insertBefore(wrapper, variantsBox.firstChild);
+
+        /* Also render clean thumbnail gallery beneath main image like Cleto Reyes */
+        var gallery = document.querySelector(".pdp-gallery");
+        var distinctImgs = new Set(matchedModel.choices.map(function (c) { return c.image; }).filter(Boolean));
+        if (gallery && !gallery.querySelector(".pdp-thumbs") && distinctImgs.size > 1) {
+          var thumbs = document.createElement("div");
+          thumbs.className = "pdp-thumbs";
+          thumbs.setAttribute("role", "tablist");
+          thumbs.setAttribute("aria-label", "Available colors");
+          matchedModel.choices.forEach(function (choice, idx) {
+            var v0 = (choice.variants || [])[0];
+            if (!v0 || !v0.url || !choice.image) return;
+            var item = document.createElement("button");
+            item.type = "button";
+            item.className = "pdp-thumb" + (idx === matchedChoiceIndex ? " is-active" : "");
+            item.setAttribute("aria-label", choice.color || ("Color " + (idx + 1)));
+            item.title = choice.color || "";
+            var thumbImg = document.createElement("img");
+            thumbImg.src = choice.image;
+            thumbImg.alt = choice.color || "";
+            thumbImg.loading = "lazy";
+            item.appendChild(thumbImg);
+            item.addEventListener("click", function () {
+              if (idx === matchedChoiceIndex) return;
+              colorSelect.value = String(idx);
+              colorSelect.dispatchEvent(new Event("change"));
+            });
+            thumbs.appendChild(item);
+          });
+          gallery.appendChild(thumbs);
+        }
+      })
+      .catch(function () {});
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+  else init();
 })();
 
 /* ============================================================
@@ -3294,7 +6157,7 @@
     base = /\/(pages|product)\//.test(window.location.pathname) ? "../" : "./";
   }
   var s = document.createElement("script");
-  s.src = base + "assets/i18n.js";
+  s.src = base + "assets/i18n.js?v=20260730-controls-1";
   s.defer = true;
   (document.head || document.documentElement).appendChild(s);
 })();
@@ -3315,26 +6178,16 @@
     base = /\/(pages|product)\//.test(window.location.pathname) ? "../" : "./";
   }
   var s = document.createElement("script");
-  s.src = base + "assets/currency.js";
+  s.src = base + "assets/currency.js?v=20260730-controls-1";
   s.defer = true;
   (document.head || document.documentElement).appendChild(s);
 })();
 
-/* ── PDP variant image fixer ───────────────────────────────────────────────
-   The inline script baked into product/*.html picks the variant image by
-   scoring gallery filenames with a flat "+1 per any word hit" rule. That
-   makes "French Vanilla Cream / 2 lb." tie with "cookies-cream-2lb.png"
-   (shared word "cream" + size) and the wrong flavor wins by array order.
-   Some baked variant data also carries a wrong image_url outright.
-
-   This module re-scores after the inline handler runs (cart.js is deferred,
-   so our change listeners are registered later and always run last):
-   - flavor-like values (no digits) weigh far more than size-like values
-   - word matches are proportional (matched/total), so "french vanilla"
-     (2/3) beats a stray "cream" (1/3)
-   - if nothing matches the flavor signal, the image is left untouched
-   It also overwrites the Add-to-Cart image (data-cart-image) so the cart
-   thumbnail matches the chosen variant. No page regeneration needed. */
+/* ── PDP variant image sync ────────────────────────────────────────────────
+   Keep PDP imagery pinned to the exact variant image already selected by
+   the page/controller. If a variant has no image_url, leave the current
+   gallery state untouched instead of guessing across unrelated product
+   images. This avoids flavor-change blinks and wrong-photo swaps. */
 (function () {
   function initPdpImageFix() {
     var mainImg = document.getElementById("pdp-main-image");
@@ -3348,72 +6201,11 @@
     );
     var addBtn = document.querySelector("[data-pdp-add-button]");
 
-    function fileBlob(src) {
-      var last = String(src || "").split("?")[0].split("/").pop() || "";
-      try { last = decodeURIComponent(last); } catch (e) { /* keep raw */ }
-      return last.toLowerCase().replace(/[^a-z0-9]+/g, "");
-    }
-
-    var gallery = thumbs
-      .map(function (btn) {
-        var src = btn.getAttribute("data-src");
-        return src ? { src: src, blob: fileBlob(src) } : null;
-      })
-      .filter(Boolean);
-    if (!gallery.length && mainImg.src) {
-      gallery = [{ src: mainImg.src, blob: fileBlob(mainImg.src) }];
-    }
-
-    function groupOf(value) {
-      var words =
-        String(value == null ? "" : value)
-          .toLowerCase()
-          .match(/[a-z0-9]+/g) || [];
-      return {
-        compact: words.join(""),
-        words: words.filter(function (w) { return w.length >= 3; }),
-        sizeLike: /\d/.test(words.join("")),
-      };
-    }
-
-    function bestImage(values) {
-      var groups = values.map(groupOf).filter(function (g) { return g.compact; });
-      if (!groups.length || !gallery.length) return null;
-      var best = null;
-      var bestScore = 0;
-      gallery.forEach(function (img) {
-        if (!img.blob) return;
-        var score = 0;
-        groups.forEach(function (g) {
-          var full = g.sizeLike ? 1 : 4;
-          if (img.blob.indexOf(g.compact) !== -1) {
-            score += full;
-            return;
-          }
-          if (!g.words.length) return;
-          var matched = g.words.filter(function (w) {
-            return img.blob.indexOf(w) !== -1;
-          }).length;
-          if (matched > 0) score += (full * 0.75 * matched) / g.words.length;
-        });
-        if (score > bestScore) {
-          bestScore = score;
-          best = img.src;
-        }
-      });
-      /* Require a non-size signal so a size-only hit can never swap the
-         image to a different flavor. */
-      var hasNonSize = groups.some(function (g) { return !g.sizeLike; });
-      var threshold = hasNonSize ? 1 : 0.5;
-      return bestScore >= threshold ? best : null;
-    }
-
     function apply() {
-      var values = selects
-        .map(function (s) { return s.value; })
-        .filter(Boolean);
-      if (!values.length) return;
-      var src = bestImage(values);
+      var exactVariantSrc = addBtn && addBtn.dataset
+        ? String(addBtn.dataset.cartImage || "").trim()
+        : "";
+      var src = exactVariantSrc;
       if (!src) return;
       if (mainImg.src !== src) mainImg.src = src;
       markActive(src);
@@ -3426,9 +6218,7 @@
       });
     }
 
-    /* Shared with the live-catalog PDP renderer so a late API refresh
-       can't reintroduce a mismatched variant image. */
-    window.AthletonicPdpImage = { pick: bestImage, markActive: markActive };
+    window.AthletonicPdpImage = { pick: function () { return null; }, markActive: markActive };
 
     selects.forEach(function (s) {
       /* Registered after the inline PDP script's own listener, so this
@@ -3469,7 +6259,7 @@
   }
 
   function addChip(container, current, original) {
-    if (!container || container.querySelector(".deal-pct")) return;
+    if (!container || container.querySelector(".deal-pct, .product-sale-badge")) return;
     var pct = Math.round((1 - current / original) * 100);
     if (!isFinite(pct) || pct < 5 || pct > 90) return;
     var chip = document.createElement("span");
@@ -3481,8 +6271,9 @@
   function applyDealChips(root) {
     var scope = root && root.querySelectorAll ? root : document;
     scope.querySelectorAll(".product-price-line").forEach(function (line) {
+      if (line.querySelector(".deal-pct, .product-sale-badge")) return;
       var current = line.querySelector("strong");
-      var original = line.querySelector("span");
+      var original = line.querySelector("span:not(.deal-pct):not(.product-sale-badge), s.product-compare-price");
       if (!current || !original) return;
       addChip(line, priceOf(current), priceOf(original));
     });
@@ -3525,3 +6316,7 @@
     init();
   }
 })();
+
+/* Athletonic brand navigation: use the existing department menu design. */
+(function(){var menu="<details class=\"department-submenu department-shop-menu\" name=\"departments\"><summary>Brands</summary><div class=\"department-submenu-panel department-mega-panel\"><a class=\"department-menu-feature\" data-mobile-label=\"Shop all \u00b7 Brands\" href=\"/brands\"><span>FEATURED BRANDS</span><strong>Brand Directory</strong><small>Shop our official brand collections.</small><b aria-hidden=\"true\">Explore \u2192</b></a><div class=\"department-menu-collections\"><div class=\"department-menu-group\"><p>STREETWEAR & HEADWEAR</p><a href=\"/new-era\">New Era</a><a href=\"/47-brand\">\u201947 Brand</a><a href=\"/pro-standard\">Pro Standard</a><a href=\"/ed-hardy\">Ed Hardy</a><a href=\"/hoodrich\">Hoodrich</a><a href=\"/juicy-couture\">Juicy Couture</a><a href=\"/von-dutch\">Von Dutch</a></div><div class=\"department-menu-group\"><p>FOOTWEAR & ACTIVEWEAR</p><a href=\"/on\">On</a><a href=\"/puma\">Puma</a><a href=\"/saucony\">Saucony</a><a href=\"/fairtex\">Fairtex</a><a href=\"/twins-special\">Twins Special</a><a href=\"/cleto-reyes\">Cleto Reyes</a><a href=\"/brands\">All brands \u2192</a></div></div></div></details>";var paths=["/new-era", "/47-brand", "/ed-hardy", "/hoodrich", "/juicy-couture", "/on", "/pro-standard", "/puma", "/saucony", "/von-dutch"];function apply(){document.querySelectorAll('nav.department-nav').forEach(function(nav){var link=nav.querySelector('a[href="/brands"]');var details=link&&link.closest('details');if(details){if(paths.every(function(path){return details.querySelector('a[href="'+path+'"]');}))return;var template=document.createElement('template');template.innerHTML=menu;var collection=details.querySelector('.department-menu-collections')||details.querySelector('.department-submenu-panel');if(!collection)return;template.content.querySelectorAll('.department-menu-group').forEach(function(group){group.querySelectorAll('a').forEach(function(a){if(details.querySelector('a[href="'+a.getAttribute('href')+'"]'))a.remove();});if(group.querySelector('a'))collection.appendChild(group.cloneNode(true));});return;}if(link){var template=document.createElement('template');template.innerHTML=menu;link.replaceWith(template.content.firstElementChild);}});}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',apply);else apply();})();
+/* Athletonic brand navigation: handled by mountNavigation above. */
